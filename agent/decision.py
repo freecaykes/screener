@@ -16,9 +16,11 @@ is anchored on what days with that setup AND that level of match have actually d
             time cap), from train/setup_model.predict_final (layered evidence, each layer weighted by
             how much out-of-sample support it has)
   news      the LLM reads the headlines IN THE CONTEXT of the setup (is the dip noise or lasting damage?
-            is there a real catalyst behind the breakout?) and returns sentiment / thesis / materiality.
-              - veto  : news that contradicts the trade materially (a thesis-breaking event under a dip
-                        buy) blocks it. This is a risk rule, stated plainly, not a fitted weight.
+            is there a real catalyst behind the breakout?) and returns sentiment / thesis / materiality
+            plus an explicit recommendation.
+              - action: the recommendation is authoritative. BUY permits a long entry (technicals and EV
+                        still gate it); HOLD blocks a new long; SELL exits the long if held. The model
+                        already weighs materiality, so no extra materiality threshold is applied here.
               - shift : otherwise news moves p in log-odds by  gamma * (direction * sentiment * strength).
                         gamma starts from a weak prior and is learned from this agent's own logged calls
                         once their cycle outcomes are known (refit_news).
@@ -54,9 +56,6 @@ cfg = get_config()
 LOG_PATH = "signal_log.jsonl"
 PARAMS_PATH = "decision_params.json"
 
-# ---- decision policy: risk appetite, not predictions -----------------------------
-VETO_MATERIALITY = 0.6            # news must be at least this material to veto a trade
-
 # ---- prior for the news weight (log-odds shift per +1.0 of aligned news strength) --
 GAMMA_PRIOR_MEAN = 0.15
 GAMMA_PRIOR_SD = 0.40             # wide: we don't know; logged outcomes override this
@@ -76,21 +75,37 @@ def _logit(p): p = min(max(p, 1e-3), 1 - 1e-3); return math.log(p / (1 - p))
 # News in the context of a setup (pure)
 # ---------------------------------------------------------------------------
 def news_effect(setup: str, news: Optional[dict]) -> dict:
-    """Turn the LLM's structured reading into (strength aligned with the trade, veto?).
+    """Turn the LLM's structured reading into the action it implies plus a log-odds strength.
 
-    news = {"sentiment": -1..1, "thesis": "improved"|"intact"|"damaged"|"unclear", "materiality": 0..1}
+    news = {"sentiment": -1..1, "thesis": "improved"|"intact"|"damaged"|"unclear",
+            "materiality": 0..1, "recommendation": "BUY"|"SELL"|"HOLD"}
     strength = direction * sentiment * (0.5 + 0.5 * materiality): positive when the news SUPPORTS the trade.
+    The recommendation is authoritative: BUY permits an entry, HOLD blocks one, SELL exits. No materiality
+    threshold is applied -- the model already weighed materiality when choosing the recommendation.
+    A missing/invalid recommendation is ignored (it neither blocks nor triggers a trade).
     """
     if not news:
-        return {"strength": 0.0, "veto": False, "why": ""}
+        return {"strength": 0.0, "recommendation": None, "sell_exit": False, "block_buy": False, "why": ""}
     d = 1.0 if setup in _BUYS else -1.0
     sent = float(np.clip(news.get("sentiment", 0.0), -1.0, 1.0))
     mat = float(np.clip(news.get("materiality", 0.0), 0.0, 1.0))
-    thesis = str(news.get("thesis", "unclear"))
-    against = (d > 0 and thesis == "damaged") or (d < 0 and thesis == "improved")
-    veto = bool(against and mat >= VETO_MATERIALITY)
-    why = f"news says the thesis is '{thesis}' (materiality {mat:.2f}) -- against this {'buy' if d > 0 else 'sell'}" if veto else ""
-    return {"strength": d * sent * (0.5 + 0.5 * mat), "veto": veto, "why": why}
+    rec = str(news.get("recommendation") or "").strip().upper()
+    if rec not in ("BUY", "SELL", "HOLD"):
+        rec = None
+    sell_exit = rec == "SELL"
+    block_buy = bool(d > 0 and rec in ("SELL", "HOLD"))
+    why = ""
+    if sell_exit:
+        why = "news recommends SELL -- exit the long if held"
+    elif block_buy:
+        why = f"news recommends {rec}; not buying"
+    return {
+        "strength": d * sent * (0.5 + 0.5 * mat),
+        "recommendation": rec,
+        "sell_exit": sell_exit,
+        "block_buy": block_buy,
+        "why": why,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -168,20 +183,27 @@ def decide(
             "gaps": list(gaps or []), "provisional": provisional,
             "bar_complete": bool(bar_complete), "price_reaction": dict(price_reaction or {})}
 
-    # Computed before any early exit so that vetoed / blocked setups are still LOGGED with their probability
-    # and news reading: you can later check whether the veto and the blackout actually helped, and the
+    # Computed before any early exit so that blocked setups are still LOGGED with their probability and
+    # news reading: you can later check whether the LLM's call and the blackout actually helped, and the
     # news weight is not learned only from the trades that happened to pass.
     eff = news_effect(setup, news)
     gamma = float(params["news_gamma"])
     log_fields = {}
     if p_info is not None:
         log_fields = {"p_pre_news": round(float(p_info["p_final"]), 3), "news": news,
-                      "news_strength": round(eff["strength"], 3), "ev_R": None}
+                      "news_strength": round(eff["strength"], 3),
+                      "llm_recommendation": eff["recommendation"], "ev_R": None}
 
     # Exit first: a rejected resistance is a SELL regardless of any entry probability.
     if resistance_rejected:
         detail = {**base, **log_fields, "watch": False,
                   "reason": f"resistance {plan['resistance']} rejected; exit the long if held"}
+        return {"signal": "SELL", "confidence": 0.0, "score": 0.0, "detail": detail}
+
+    # An explicit SELL recommendation is an exit: the model already weighed the news' materiality.
+    if eff["sell_exit"]:
+        detail = {**base, **log_fields, "watch": False,
+                  "reason": f"LLM recommends SELL; exit the long if held"}
         return {"signal": "SELL", "confidence": 0.0, "score": 0.0, "detail": detail}
 
     # The bearish patterns are exit/avoid context, never short entries.
@@ -193,8 +215,8 @@ def decide(
         return _hold(f"earnings in {days_to_earn:.0f} day(s): inside the {setups.MAX_CYCLE_BARS}-bar cycle", **base, **log_fields, watch=alert)
     if p_info is None:
         return _hold("setup active but no model/evidence available", **base, watch=alert)
-    if eff["veto"]:
-        return _hold("NEWS VETO: " + eff["why"], **base, **log_fields, watch=alert)
+    if eff["block_buy"]:
+        return _hold(eff["why"], **base, **log_fields, watch=alert)
 
     p_pre = float(p_info["p_final"])
     p = _sigmoid(_logit(p_pre) + gamma * eff["strength"])
@@ -212,6 +234,7 @@ def decide(
         "setup_trust": round(p_info["setup_trust"], 2), "model_trust": round(p_info["model_trust"], 2),
         "p_pre_news": round(p_pre, 3), "p_final": round(p, 3),
         "news": news, "news_strength": round(eff["strength"], 3),
+        "llm_recommendation": eff["recommendation"],
         "gamma": round(gamma, 3),
         "gamma_source": params.get("source", "prior") + (f" (n={params['n']})" if params.get("n") else ""),
         "r_win": round(r_win, 3), "r_nonwin": round(r_nw, 3),
@@ -299,6 +322,7 @@ def record(state: dict, out: dict, path: str = LOG_PATH) -> None:
             "resistance_rejected": bool((d.get("plan") or {}).get("resistance_rejected", False)),
             "p_pre_news": d["p_pre_news"], "news_strength": d["news_strength"],
             "sentiment": news.get("sentiment"), "thesis": news.get("thesis"), "materiality": news.get("materiality"),
+            "recommendation": news.get("recommendation"),
             "headline": (state.get("headlines") or [""])[0][:160],
             "price_reaction": state.get("price_reaction") or {},
             "signal": out["signal"], "ev_R": d.get("ev_R"), "reason": d.get("reason", "")[:120],

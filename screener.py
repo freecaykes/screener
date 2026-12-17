@@ -118,6 +118,8 @@ def print_result(ticker: str, result: dict) -> None:
     news = d.get("news") or result.get("news_analysis")
     if news:
         logging.info(f"   News     : sentiment {news['sentiment']:+.2f}, thesis '{news['thesis']}', materiality {news['materiality']:.2f} -- {news.get('reason', '')}")
+        if news.get("recommendation"):
+            logging.info(f"   LLM rec  : {news['recommendation']}")
         if news.get("plan"):
             logging.info(f"   LLM plan : {news['plan']}")
     if "p_final" in d:
@@ -142,7 +144,7 @@ def print_result(ticker: str, result: dict) -> None:
         tag = "WATCH" if d.get("watch") else "HOLD"
         logging.info(f"   Signal   : **HOLD** [{tag}] {d.get('reason', '')}")
     elif result["signal"] == "SELL":
-        logging.info(f"   Signal   : **SELL** (resistance rejected -- exit the long if held)")
+        logging.info(f"   Signal   : **SELL** ({d.get('reason') or 'exit the long if held'})")
     else:
         logging.info(
             f"   Signal   : **{result['signal']}** "
@@ -172,7 +174,7 @@ async def consumer(id: int, ticker_agent: TickerAgent):
                             f"\n Entry {plan.get('entry_ref')} | stop {plan.get('stop')} "
                             f"| target {plan.get('target')}"
                         )
-                    why = ("resistance rejected -- exit the long if held" if signal == "SELL"
+                    why = (detail.get("reason") or "exit the long if held" if signal == "SELL"
                            else f"P(profitable cycle) {result['signal_confidence']:.0%}")
                     notify(
                         f"[{ticker}] - {signal}",

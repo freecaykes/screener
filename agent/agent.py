@@ -54,7 +54,7 @@ class AgentState(TypedDict):
     at_new_high: bool
     resistance_rejected: bool   # the last completed bar touched resistance and closed below it
     p_info: Optional[dict]      # layered probability the swing cycle is profitable
-    news_analysis: Optional[dict]  # LLM reading of the headlines in the context of the setup
+    news_analysis: Optional[dict]  # LLM reading of the headlines in the context of the setup (incl. recommendation)
     sentiment_score: float      # news_analysis["sentiment"] (0 if none)
     signal: str
     signal_confidence: float    # P(target before stop) after news; 0 when abstaining before estimating
@@ -409,10 +409,14 @@ Resistance: {resistance_text}.
 
 Headlines: {' | '.join(state['headlines'])}
 
-Use ONLY the headlines above. Do not invent or recall other news. Reply with ONLY the following JSON object:
+Use ONLY the headlines above. Do not invent or recall other news.
+`recommendation` is your synthesis of sentiment, thesis and materiality: commit to exactly one action.
+Respond with ONLY a single valid JSON object -- no markdown, no code fences, no text before or after it.
+Every field below is required:
 {{"sentiment": <number from -1 (very negative for the stock) to 1 (very positive)>,
  "thesis": "improved" | "intact" | "damaged" | "unclear"   (effect of this news on the company's business outlook),
  "materiality": <number 0 to 1: how much this could lastingly change the outlook; 0 = noise>,
+ "recommendation": "BUY" | "SELL" | "HOLD"   (the action you recommend for this long-only trader),
  "reason": "<one short sentence>",
  "plan": "<one short sentence: act now, wait for confirmation, or avoid>"}}
         """
@@ -430,7 +434,10 @@ Use ONLY the headlines above. Do not invent or recall other news. Reply with ONL
     @staticmethod
     def _parse_news(text: str) -> dict:
         """Parse the model's JSON; fall back to a bare number (sentiment only) if it didn't comply."""
-        out = {"sentiment": 0.0, "thesis": "unclear", "materiality": 0.0, "reason": "", "plan": ""}
+        out = {
+            "sentiment": 0.0, "thesis": "unclear", "materiality": 0.0,
+            "recommendation": None, "reason": "", "plan": "",
+        }
         m = re.search(r"\{.*\}", text, re.S)
         if m:
             try:
@@ -439,6 +446,8 @@ Use ONLY the headlines above. Do not invent or recall other news. Reply with ONL
                 out["materiality"] = float(max(min(float(j.get("materiality", 0.0)), 1.0), 0.0))
                 th = str(j.get("thesis", "unclear")).lower()
                 out["thesis"] = th if th in ("improved", "intact", "damaged", "unclear") else "unclear"
+                rec = str(j.get("recommendation", "")).strip().upper()
+                out["recommendation"] = rec if rec in ("BUY", "SELL", "HOLD") else None
                 out["reason"] = str(j.get("reason", ""))[:200]
                 out["plan"] = str(j.get("plan", ""))[:200]
                 return out

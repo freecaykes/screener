@@ -72,7 +72,7 @@ class RuntimeConfig:
     news_fetch_timeout_sec: int = 30
     news_limit: int = 5
     max_concurrent: int = 5
-    intraday_enabled: bool = True
+    intraday_enabled: bool = False
     intraday_interval: str = "1m"
     quote_poll_interval_sec: int = 60
     price_trigger_atr: float = 0.35

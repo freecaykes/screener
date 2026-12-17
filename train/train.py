@@ -1,12 +1,12 @@
 # =============================================================================
 # TRAIN / LOAD THE SETUP MODEL
 # =============================================================================
-# The app trades four swing setups on the tickers YOU list (nothing else is trained on):
-#   pullback_buy / breakout_buy  and their mirrors  rally_sell / breakdown_sell.
-# This module learns, from those tickers' own history, how likely each setup is to reach its
-# profit target before its stop (train/setups.py defines both), and checks honestly whether the
-# model has any out-of-sample skill (train/setup_model.py). SPY and the VIX are downloaded as
-# reference series only; they are never training rows.
+# The app is long-only: it buys pullback_buy / breakout_buy on the tickers YOU list (nothing else
+# is trained on). rally_sell / breakdown_sell are detected only as exit/avoid context.
+# This module learns, from those tickers' own history, how likely each long entry is to complete a
+# profitable swing cycle -- sell into resistance, or leave on the stop / trend break / time cap
+# (train/setups.py) -- and checks honestly whether the model has out-of-sample skill
+# (train/setup_model.py). SPY and the VIX are reference series only; never training rows.
 #
 # The cache stores the feature list, strategy parameters, requested tickers and benchmarks, so a
 # stale pickle is retrained instead of silently loaded.
@@ -26,14 +26,16 @@ cfg = get_config()
 
 TRAIN_PERIOD = "10y"
 MODEL_PATH = "setup_bundle_v1.pkl"
-BUNDLE_VERSION = 1
+BUNDLE_VERSION = 2
 
 BUNDLE: Optional[dict] = None
 
 
 def _strategy_signature() -> dict:
     return {
-        "tp_atr": setups.TP_ATR, "sl_atr": setups.SL_ATR, "max_hold": setups.MAX_HOLD, "cost_pct": setups.COST_PCT,
+        "tp_atr": setups.TP_ATR, "sl_atr": setups.SL_ATR, "max_hold": setups.MAX_HOLD,
+        "max_cycle_bars": setups.MAX_CYCLE_BARS, "min_reward_r": setups.MIN_REWARD_R,
+        "resistance_pivot_k": setups.RESISTANCE_PIVOT_K, "cost_pct": setups.COST_PCT,
         "pullback_min_atr": setups.PULLBACK_MIN_ATR, "breakout_lookback": setups.BREAKOUT_LOOKBACK,
         "breakout_min_rel_volume": setups.BREAKOUT_MIN_REL_VOLUME, "ema_touch_atr": setups.EMA_TOUCH_ATR, "close_match": setup_model.CLOSE_MATCH, "partial_match": setup_model.PARTIAL_MATCH,
     }

@@ -2,7 +2,7 @@
 # Secrets (the API key) do NOT go here: put them in .env and name the variable below.
 
 [general]
-tickers = ["CELH", "NBIS", "UBER", "AVGO", "NVDA"]
+tickers = ["CELH", "NBIS", "UBER", "AMD", "NVDA", "SPY"]
 logging_level = "INFO"
 notification_host="https://ntfy.sh"
 notification_topic="screener-alerts-xk7k2q9"
@@ -13,7 +13,7 @@ news_limit = 5                 # headlines fetched per ticker
 news_fetch_timeout_sec = 10    # give up on a slow news fetch after this long
 max_concurrent = 5             # consumer workers analysing tickers at once
 
-intraday_enabled = true        # use live partial bars and the price-trigger loop
+intraday_enabled = false       # daily-only decisions; live partial bars and the price-trigger loop are off
 intraday_interval = "1m"       # yfinance interval for live bars
 quote_poll_interval_sec = 60   # quote-cache refresh; only threshold crossings queue a ticker
 price_trigger_atr = 0.35       # queue when price moves this many daily ATRs from the last trigger

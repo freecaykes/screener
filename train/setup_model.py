@@ -1,23 +1,24 @@
 """
 train/setup_model.py -- learns WHEN a setup works, and says honestly whether it can.
 
-For every day a setup fires on one of YOUR tickers we know what happened next (did price reach the
-profit target before the stop within MAX_HOLD bars? -- see setups.barrier_outcome). The model
-predicts that probability from the direction-normalised setup features.
+For every long entry that fires on one of YOUR tickers we know what happened next: did the swing cycle
+make money -- sell into resistance, or leave on the stop / trend break / time cap? (see
+setups.cycle_outcome). The model predicts that probability from the long-only setup features.
 
 Evidence, not hope:
-  * Validation is walk-forward BY DATE with a purge (a setup's outcome looks MAX_HOLD bars ahead, so
+  * Validation is walk-forward BY DATE with a purge (a cycle can run MAX_CYCLE_BARS bars ahead, so
     training rows too close to a test block are removed). Tickers share dates (market days), so rows
     are never split across train/test by ticker.
-  * Skill = fold AUC computed WITHIN each setup type (does it rank winners above losers among setups of the
-    same kind?), so learning that shorts and longs have different base win rates earns nothing. The gate needs both a meaningful edge over
+  * Skill = fold AUC computed WITHIN each entry setup (does it rank winners above losers among setups of
+    the same kind?), so learning a base rate earns nothing. The gate needs both a meaningful edge over
     0.5 and a t-statistic across folds; fold-to-fold spread already reflects overlapping outcomes.
   * The model's probabilities are recalibrated (Platt) on the out-of-sample predictions and shrunk
     toward each setup's historical win rate by a soft trust weight, so a weak model can't swing a
     decision on its own.
 
-With few tickers there are few setups (a ticker gives roughly 5-30 per year across all four types),
-so expect the gate to reject often. That is the correct answer when there isn't enough evidence.
+With few tickers there are few entries (a ticker gives roughly 5-30 per year across all four patterns,
+half of them long), so expect the gate to reject often. That is the correct answer when there isn't
+enough evidence.
 """
 from __future__ import annotations
 
@@ -103,14 +104,13 @@ def predict_p(model, X: pd.DataFrame) -> np.ndarray:
 # Dataset
 # ---------------------------------------------------------------------------
 def build_dataset(tickers: list[str], period: Optional[str] = None):
-    """Pooled labelled days for YOUR tickers only, plus the any-day control group.
+    """Pooled labelled long entries for YOUR tickers only, plus the any-day long control.
 
-    Every usable day is a row: its best-matching setup (always one of the four), how fully formed it is
-    (`match`, and `bucket`: hard / close / partial / weak), the direction-normalised features, and the
-    outcome of a trade in that setup's direction (y = target before stop, R = result in stop distances).
-    A has one row per (ticker, day, direction): what entering on ANY day would have done with the same
-    barriers -- the thing every group has to beat (quality stocks drift up, so a long can win with no
-    timing skill at all).
+    Only the two long entry setups (pullback_buy / breakout_buy) are rows; the bearish patterns are
+    exit/avoid context and never training examples. Each row carries the features and the outcome of
+    the actual swing cycle (train/setups.cycle_outcome): enter next open, sell into resistance on a
+    rejection, hold through a breakout, or leave on the stop / trend break / time cap. R is measured in
+    stop distances. `A` is the any-day long control -- the thing every entry group has to beat.
     """
     period = period or "10y"
     vix = features.fetch_vix(period)
@@ -136,18 +136,19 @@ def build_dataset(tickers: list[str], period: Optional[str] = None):
             logging.info(f"  ⚠️  {tkr}: no usable rows, skipped")
             continue
 
-        for d in (1.0, -1.0):  # what entering on a random day would have done, same barriers
-            lab_a = setups.label_rows(prices, table.assign(direction=d))
-            lab_a = lab_a[["direction", "atr_pct", "y", "R"]].copy()
-            lab_a["ticker"], lab_a["date"] = tkr, lab_a.index
-            any_frames.append(lab_a.reset_index(drop=True))
+        # what entering long on ANY day would have done, same exit rules (the no-timing anchor)
+        lab_a = setups.label_rows(prices, table.assign(direction=1.0))
+        lab_a = lab_a[["direction", "atr_pct", "y", "R"]].copy()
+        lab_a["ticker"], lab_a["date"] = tkr, lab_a.index
+        any_frames.append(lab_a.reset_index(drop=True))
 
         lab = setups.label_rows(prices, table)
+        lab = lab[lab["setup"].isin(setups.ENTRY_SETUPS) & (lab["direction"] > 0)].copy()
         lab["ticker"], lab["date"] = tkr, lab.index
         lab["bucket"] = np.select([lab["hard"] == 1, lab["match"] >= CLOSE_MATCH, lab["match"] >= PARTIAL_MATCH],
                                   ["hard", "close", "partial"], default="weak")
         frames.append(lab.reset_index(drop=True))
-        logging.info(f"  → {tkr}: {len(lab)} labelled days; strict setups (hard) {int((lab['hard'] == 1).sum())}, "
+        logging.info(f"  → {tkr}: {len(lab)} long entries; strict setups (hard) {int((lab['hard'] == 1).sum())}, "
               f"close {int((lab['bucket'] == 'close').sum())}")
 
     if not frames:
@@ -156,8 +157,8 @@ def build_dataset(tickers: list[str], period: Optional[str] = None):
 
 
 def baselines_from(A: pd.DataFrame) -> dict:
-    """Any-day win rate (target before stop) per direction."""
-    return {"long": float(A.loc[A["direction"] > 0, "y"].mean()), "short": float(A.loc[A["direction"] < 0, "y"].mean())}
+    """Any-day long win rate under the same cycle exits (the no-timing anchor)."""
+    return {"long": float(A.loc[A["direction"] > 0, "y"].mean())}
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +244,7 @@ def walk_forward_validate(D: pd.DataFrame, n_folds: int = 8, first_test_frac: fl
     dates = np.sort(D["date"].unique())
     n = len(dates)
     edges = np.linspace(int(n * first_test_frac), n, n_folds + 1).astype(int)
-    purge = pd.offsets.BDay(setups.MAX_HOLD + 2)
+    purge = pd.offsets.BDay(setups.MAX_CYCLE_BARS + 2)
 
     ics, aucs, skills, oos = [], [], [], []
     for k in range(n_folds):
@@ -283,7 +284,7 @@ def walk_forward_validate(D: pd.DataFrame, n_folds: int = 8, first_test_frac: fl
         a, b = float(_logit(base_pooled)), 0.0
 
     per_setup = {}
-    for s in setups.SETUPS:
+    for s in setups.ENTRY_SETUPS:
         allr = D[D["setup"] == s]
         o = pooled[pooled["setup"] == s]
         per_setup[s] = {
@@ -299,15 +300,21 @@ def walk_forward_validate(D: pd.DataFrame, n_folds: int = 8, first_test_frac: fl
             base_by_setup[s] = float((v["n"] * v["win_rate"] + BASE_SHRINK_N * base_pooled) / (v["n"] + BASE_SHRINK_N))
 
     nw = D[D["y"] == 0]
+    wins = D[D["y"] == 1]
     r_nw_pooled = float(nw["R"].mean()) if len(nw) else -1.0
-    r_nonwin_by_setup = {}
-    for s_ in setups.SETUPS:
+    r_win_pooled = float(wins["R"].mean()) if len(wins) else 1.0
+    r_nonwin_by_setup, r_win_by_setup = {}, {}
+    for s_ in setups.ENTRY_SETUPS:
         sub = nw[nw["setup"] == s_]
         if len(sub):
             r_nonwin_by_setup[s_] = float((len(sub) * sub["R"].mean() + BASE_SHRINK_N * r_nw_pooled) / (len(sub) + BASE_SHRINK_N))
+        wsub = wins[wins["setup"] == s_]
+        if len(wsub):
+            r_win_by_setup[s_] = float((len(wsub) * wsub["R"].mean() + BASE_SHRINK_N * r_win_pooled) / (len(wsub) + BASE_SHRINK_N))
 
     return {
         "r_nonwin_pooled": r_nw_pooled, "r_nonwin_by_setup": r_nonwin_by_setup,
+        "r_win_pooled": r_win_pooled, "r_win_by_setup": r_win_by_setup,
         "n_rows": int(len(D)), "n_folds": k, "ic_by_fold": [round(x, 3) for x in ics],
         "ic_mean": ic_mean, "auc_mean": auc_mean, "t_stat": t_stat,
         "brier_skill_mean": float(np.mean(skills)) if skills else float("nan"),
@@ -318,9 +325,10 @@ def walk_forward_validate(D: pd.DataFrame, n_folds: int = 8, first_test_frac: fl
 
 
 def print_validation(m: dict, rules: dict, baselines: dict) -> None:
-    rr = setups.TP_ATR / setups.SL_ATR
-    logging.info(f"\n Evidence 1 -- does each setup, at each level of match, beat entering on a random day? (month-clustered, net of {setups.COST_PCT}% costs)")
-    logging.info(f"   barriers: target {setups.TP_ATR:g} ATR / stop {setups.SL_ATR:g} ATR / {setups.MAX_HOLD} bars (break-even win rate {1/(1+rr):.0%} before costs); any-day win rate: long {baselines['long']:.1%}, short {baselines['short']:.1%}")
+    r_win, r_nw = m.get("r_win_pooled", 1.0), m.get("r_nonwin_pooled", -1.0)
+    be = -r_nw / (r_win - r_nw) if r_win > r_nw else float("nan")
+    logging.info(f"\n Evidence 1 -- does each long setup, at each level of match, beat entering on a random day? (month-clustered, net of {setups.COST_PCT}% costs)")
+    logging.info(f"   exits: sell at resistance / stop {setups.SL_ATR:g} ATR / max {setups.MAX_CYCLE_BARS} bars; mean win {r_win:+.2f}R, loss {r_nw:+.2f}R (break-even win rate {be:.0%}); any-day long win rate {baselines['long']:.1%}")
     logging.info(f"   only 'hard' (all conditions met) and 'close' (match >= {CLOSE_MATCH}) can be validated this way; gate: n >= {MIN_RULE_N}, months >= {MIN_RULE_MONTHS}, lift >= {MIN_LIFT_R}R, t >= {RULE_MIN_T}, net R > 0")
     logging.info(f"   {'group':<24} {'n':>5} {'win%':>6} {'anyday':>7} {'netR':>6} {'anyR':>6} {'liftR':>6} {'t':>5}  trusted")
     
@@ -357,9 +365,8 @@ def rule_validation(D: pd.DataFrame, A: pd.DataFrame) -> dict:
     definition not the setup, so no setup edge is claimed for them (their numbers are still reported).
     """
     out = {}
-    for s in setups.SETUPS:
-        d = 1.0 if s in ("pullback_buy", "breakout_buy") else -1.0
-        a = A[A["direction"] == d]
+    for s in setups.ENTRY_SETUPS:
+        a = A[A["direction"] > 0]
         for b in BUCKETS:
             r = D[(D["setup"] == s) & (D["bucket"] == b)]
             testable = b in VALIDATABLE_BUCKETS
@@ -391,22 +398,21 @@ def rule_validation(D: pd.DataFrame, A: pd.DataFrame) -> dict:
 # Inference
 # ---------------------------------------------------------------------------
 def predict_final(bundle: dict, x: dict, setup: str, hard: bool = False) -> dict:
-    """Probability that THIS trade reaches its target before its stop, built from evidence in layers.
+    """Probability this long entry has a profitable swing cycle, built from evidence in layers.
 
     group     (setup, match bucket) the day falls in, e.g. "pullback_buy|close"
-    p_any     win rate of entering on a random day in this direction (the no-edge anchor)
+    p_any     win rate of entering long on a random day with the same exits (the no-edge anchor)
     p_group   that group's own historical win rate (shrunk toward p_any when the group is rare)
     p_anchor  p_any + u * (p_group - p_any)         u = rule-level trust weight of the group (0..1)
     p_model   the classifier, recalibrated out-of-sample (Platt); its deviation from p_group is the
               within-group adjustment, counted in proportion to the model trust weight w
     p_final = p_anchor + w * (p_cal - p_group)
 
-    With no evidence for either layer this collapses to the any-day win rate (no edge claimed), however
-    good the pattern looks.
+    With no evidence for either layer this collapses to the any-day long win rate (no edge claimed).
+    r_win / r_nonwin are the mean cycle R of winning / losing entries and drive the EV.
     """
     m, rules = bundle["metrics"], bundle["rules"]
-    is_long = setup in ("pullback_buy", "breakout_buy")
-    p_any = bundle["baselines"]["long" if is_long else "short"]
+    p_any = bundle["baselines"]["long"]
     bucket = bucket_of(float(x["match"]), bool(hard))
     r = rules.get(key_of(setup, bucket), {})
     n, win = r.get("n", 0), r.get("win_rate", float("nan"))
@@ -416,7 +422,7 @@ def predict_final(bundle: dict, x: dict, setup: str, hard: bool = False) -> dict
 
     p_raw = p_cal = float("nan"); w = 0.0; adj = 0.0
     if bundle.get("model") is not None:
-        X = pd.DataFrame([{c: float(x[c]) for c in SETUP_FEATURES}], columns=SETUP_FEATURES)
+        X = pd.DataFrame([{c: x.get(c, float("nan")) for c in SETUP_FEATURES}], columns=SETUP_FEATURES)
         p_raw = float(predict_p(bundle["model"], X)[0])
         p_cal = float(_sigmoid(m["calib_a"] + m["calib_b"] * _logit(p_raw)))
         w = float(m["trust_weight"])
@@ -425,6 +431,7 @@ def predict_final(bundle: dict, x: dict, setup: str, hard: bool = False) -> dict
         "bucket": bucket, "p_any": p_any, "p_group": p_group, "p_raw": p_raw, "p_cal": p_cal,
         "setup_trust": u, "model_trust": w,
         "p_final": float(np.clip(p_anchor + adj, 0.01, 0.99)),
+        "r_win": float(m.get("r_win_by_setup", {}).get(setup, m.get("r_win_pooled", 1.0))),
         "r_nonwin": float(m["r_nonwin_by_setup"].get(setup, m["r_nonwin_pooled"])),
         "validated": bool(r.get("trusted", False) or m["trusted"]),
     }

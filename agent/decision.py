@@ -1,5 +1,5 @@
 """
-agent/decision.py -- BUY / SELL / HOLD for the swing setups, with every number traceable.
+agent/decision.py -- BUY / SELL / HOLD for long-only swing cycles, with every number traceable.
 
 Every day has a SETUP: the best-matching of pullback_buy / breakout_buy / rally_sell / breakdown_sell
 (train/setups.py), with a match score from 0 to 1 (1 = the strict rule is fully met) and a list of what is
@@ -7,18 +7,23 @@ missing. How much a partial match is worth is decided by evidence, not assumed: 
 is anchored on what days with that setup AND that level of match have actually done on your tickers.
 (Without a setup at all, i.e. missing data, the signal is HOLD.)
 
-  p_final   probability the trade reaches its profit target before its stop within MAX_HOLD bars,
-            from train/setup_model.predict_final (layered evidence, each layer weighted by how much
-            out-of-sample support it has)
+  BUY       a long entry (or add) in pullback_buy / breakout_buy.
+  SELL      the nearest confirmed swing high was rejected: exit the long if held. This is the only sell;
+            the system never shorts, so rally_sell / breakdown_sell are exit/avoid context only.
+  HOLD      no action (also used for watch-list rows that are not validated or lack room to resistance).
+
+  p_final   probability the swing cycle is profitable (resistance reached before stop / trend break /
+            time cap), from train/setup_model.predict_final (layered evidence, each layer weighted by
+            how much out-of-sample support it has)
   news      the LLM reads the headlines IN THE CONTEXT of the setup (is the dip noise or lasting damage?
             is there a real catalyst behind the breakout?) and returns sentiment / thesis / materiality.
               - veto  : news that contradicts the trade materially (a thesis-breaking event under a dip
                         buy) blocks it. This is a risk rule, stated plainly, not a fitted weight.
               - shift : otherwise news moves p in log-odds by  gamma * (direction * sentiment * strength).
                         gamma starts from a weak prior and is learned from this agent's own logged calls
-                        once their stop/target outcomes are known (refit_news).
-  EV        = p * (TP/SL) + (1 - p) * avg_nonwin_R - cost_R        (in R = units of the stop distance)
-  signal    = BUY/SELL when EV >= cfg.signals.min_ev_r and the setup is validated; STRONG when EV >= cfg.signals.strong_ev_r.
+                        once their cycle outcomes are known (refit_news).
+  EV        = p * avg_win_R + (1 - p) * avg_nonwin_R - cost_R   (in R = units of the stop distance)
+  signal    = BUY when EV >= cfg.signals.min_ev_r and the setup is validated; STRONG when EV >= cfg.signals.strong_ev_r.
 
 "Validated" means a setup has out-of-sample evidence behind it: either the rule beat entering on a random
 day, or the model ranked outcomes within the setup (train/setup_model.py). Without that the setup is still
@@ -40,7 +45,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-from train import features, setups
+from train import features, resistance, setups
 from config import get_config
 
 cfg = get_config()
@@ -59,7 +64,7 @@ GAMMA_MAX = 1.5
 
 DEFAULT_PARAMS = {"news_gamma": GAMMA_PRIOR_MEAN, "news_gamma_sd": GAMMA_PRIOR_SD, "n": 0, "source": "prior"}
 
-_BUYS = ("pullback_buy", "breakout_buy")
+_BUYS = tuple(setups.ENTRY_SETUPS)
 _LAST_RECORD: dict[tuple, tuple[float, str, str]] = {}
 
 
@@ -111,36 +116,57 @@ def decide(
     intraday: bool = False,
     bar_complete: bool = True,
     price_reaction: Optional[dict] = None,
+    resistance: Optional[float] = None,
+    next_resistance: Optional[float] = None,
+    room_R: Optional[float] = None,
+    at_new_high: bool = False,
+    resistance_rejected: bool = False,
 ) -> dict:
-    """Return {'signal', 'confidence', 'score', 'detail'}.
+    """Return {'signal', 'confidence', 'score', 'detail'} for a long-only swing advisory.
 
-    confidence = P(target before stop) after news; score = expected R per trade after costs.
-    When `bar_complete` is False the plan is provisional: the entry reference is the live
-    price and the evidence bar is higher than for a completed session.
+    BUY  : a validated long entry with positive expected R.
+    SELL : the nearest confirmed resistance was rejected -- exit the long if held (also "avoid").
+    HOLD : no action. The system never shorts, so bearish patterns are exit/avoid context only.
+
+    confidence = P(profitable cycle) after news; score = expected R per trade after costs.
+    `resistance` is the nearest confirmed swing high above price; `room_R` is the reward to it in
+    stop distances. When no resistance exists (`at_new_high`) the plan falls back to TP_ATR.
     """
     params = params or DEFAULT_PARAMS
     if not setup:
         return _hold("no setup available (data missing)")
-    d = 1.0 if setup in _BUYS else -1.0
     if atr_pct is None or not np.isfinite(atr_pct) or atr_pct <= 0 or last_close is None:
         return _hold("no volatility estimate (indicators unavailable)", setup=setup)
 
     provisional = bool(intraday or not bar_complete)
-    rr = setups.TP_ATR / setups.SL_ATR
+    rr_fallback = setups.TP_ATR / setups.SL_ATR
+    stop = float(last_close * (1.0 - setups.SL_ATR * atr_pct / 100.0))
+    if resistance is not None and np.isfinite(resistance) and resistance > last_close:
+        target = float(resistance)
+    else:
+        target = float(last_close * (1.0 + setups.TP_ATR * atr_pct / 100.0))
+    target_pct = (target / last_close - 1.0) * 100.0
+    rr = target_pct / (setups.SL_ATR * atr_pct) if atr_pct > 0 else rr_fallback
     plan = {
         "entry_ref": round(float(last_close), 4),
-        "stop": round(float(last_close * (1 - d * setups.SL_ATR * atr_pct / 100)), 4),
-        "target": round(float(last_close * (1 + d * setups.TP_ATR * atr_pct / 100)), 4),
+        "stop": round(stop, 4),
+        "target": round(target, 4),
         "stop_pct": round(setups.SL_ATR * atr_pct, 2),
-        "target_pct": round(setups.TP_ATR * atr_pct, 2),
-        "max_hold_date": setups.add_trading_days(as_of, setups.MAX_HOLD + 1).date().isoformat() if as_of else None,
+        "target_pct": round(float(target_pct), 2),
+        "rr": round(float(rr), 2),
+        "resistance": None if resistance is None or not np.isfinite(resistance) else round(float(resistance), 4),
+        "next_resistance": None if next_resistance is None or not np.isfinite(next_resistance) else round(float(next_resistance), 4),
+        "room_R": None if room_R is None or not np.isfinite(room_R) else round(float(room_R), 2),
+        "at_new_high": bool(at_new_high),
+        "resistance_rejected": bool(resistance_rejected),
+        "max_hold_date": setups.add_trading_days(as_of, setups.MAX_CYCLE_BARS + 1).date().isoformat() if as_of else None,
     }
     bucket = (p_info or {}).get("bucket") or ("hard" if hard else ("close" if match >= 0.9 else ("partial" if match >= 0.75 else "weak")))
     alert = bucket in ("hard", "close")   # partial / weak matches are context, not alerts
-    base = {"setup": setup, "direction": int(d), "plan": plan, "rr": rr, "match": round(float(match), 3),
-            "hard": bool(hard), "bucket": bucket, "gaps": list(gaps or []),
-            "provisional": provisional, "bar_complete": bool(bar_complete),
-            "price_reaction": dict(price_reaction or {})}
+    base = {"setup": setup, "direction": 1, "plan": plan, "rr": round(float(rr), 2),
+            "match": round(float(match), 3), "hard": bool(hard), "bucket": bucket,
+            "gaps": list(gaps or []), "provisional": provisional,
+            "bar_complete": bool(bar_complete), "price_reaction": dict(price_reaction or {})}
 
     # Computed before any early exit so that vetoed / blocked setups are still LOGGED with their probability
     # and news reading: you can later check whether the veto and the blackout actually helped, and the
@@ -152,8 +178,19 @@ def decide(
         log_fields = {"p_pre_news": round(float(p_info["p_final"]), 3), "news": news,
                       "news_strength": round(eff["strength"], 3), "ev_R": None}
 
+    # Exit first: a rejected resistance is a SELL regardless of any entry probability.
+    if resistance_rejected:
+        detail = {**base, **log_fields, "watch": False,
+                  "reason": f"resistance {plan['resistance']} rejected; exit the long if held"}
+        return {"signal": "SELL", "confidence": 0.0, "score": 0.0, "detail": detail}
+
+    # The bearish patterns are exit/avoid context, never short entries.
+    if setup not in _BUYS:
+        return _hold(f"{setup} is an exit/avoid pattern; this system does not short", **base, **log_fields, watch=False)
+
+    # Earnings blackout blocks new buys, not exits.
     if days_to_earn is not None and np.isfinite(days_to_earn) and 0 <= days_to_earn <= cfg.signals.earnings_blackout_cal_days:
-        return _hold(f"earnings in {days_to_earn:.0f} day(s): inside the {setups.MAX_HOLD}-bar hold window", **base, **log_fields, watch=alert)
+        return _hold(f"earnings in {days_to_earn:.0f} day(s): inside the {setups.MAX_CYCLE_BARS}-bar cycle", **base, **log_fields, watch=alert)
     if p_info is None:
         return _hold("setup active but no model/evidence available", **base, watch=alert)
     if eff["veto"]:
@@ -163,8 +200,9 @@ def decide(
     p = _sigmoid(_logit(p_pre) + gamma * eff["strength"])
 
     cost_r = setups.COST_PCT / (setups.SL_ATR * atr_pct)
+    r_win = float(p_info.get("r_win", rr))
     r_nw = float(p_info.get("r_nonwin", -1.0))
-    ev = p * rr + (1 - p) * r_nw - cost_r
+    ev = p * r_win + (1 - p) * r_nw - cost_r
     validated = bool(p_info.get("validated", False)) or not cfg.signals.require_validation
 
     detail = {
@@ -176,9 +214,14 @@ def decide(
         "news": news, "news_strength": round(eff["strength"], 3),
         "gamma": round(gamma, 3),
         "gamma_source": params.get("source", "prior") + (f" (n={params['n']})" if params.get("n") else ""),
-        "r_nonwin": round(r_nw, 3), "cost_R": round(cost_r, 3), "ev_R": round(ev, 3),
+        "r_win": round(r_win, 3), "r_nonwin": round(r_nw, 3),
+        "cost_R": round(cost_r, 3), "ev_R": round(ev, 3),
         "validated": validated, "watch": False,
     }
+
+    if room_R is not None and np.isfinite(room_R) and room_R < setups.MIN_REWARD_R and not at_new_high:
+        detail.update(reason=f"only {room_R:.2f}R of room to resistance (needs {setups.MIN_REWARD_R:g}R)", watch=False)
+        return {"signal": "HOLD", "confidence": round(p, 3), "score": round(ev, 3), "detail": detail}
 
     min_ev = cfg.signals.min_ev_r if bar_complete else max(
         cfg.signals.min_ev_r, cfg.signals.provisional_min_ev_r
@@ -189,7 +232,7 @@ def decide(
 
     if ev >= min_ev and p >= cfg.signals.min_confidence and validated:
         strong = ev >= cfg.signals.strong_ev_r
-        label = ("STRONG_" if strong else "") + ("BUY" if d > 0 else "SELL")
+        label = ("STRONG_" if strong else "") + "BUY"
         return {"signal": label, "confidence": round(p, 3), "score": round(ev, 3), "detail": detail}
 
     form = "fully formed" if hard else f"{int(match * 100)}% formed ({bucket})"
@@ -249,6 +292,11 @@ def record(state: dict, out: dict, path: str = LOG_PATH) -> None:
             "provisional": bool(d.get("provisional", not complete)),
             "setup": d["setup"], "direction": d["direction"], "atr_pct": state.get("indicators", {}).get("atr_pct"),
             "match": d.get("match"), "hard": d.get("hard"), "bucket": d.get("bucket"),
+            "resistance": (d.get("plan") or {}).get("resistance"),
+            "next_resistance": (d.get("plan") or {}).get("next_resistance"),
+            "room_R": (d.get("plan") or {}).get("room_R"),
+            "at_new_high": (d.get("plan") or {}).get("at_new_high"),
+            "resistance_rejected": bool((d.get("plan") or {}).get("resistance_rejected", False)),
             "p_pre_news": d["p_pre_news"], "news_strength": d["news_strength"],
             "sentiment": news.get("sentiment"), "thesis": news.get("thesis"), "materiality": news.get("materiality"),
             "headline": (state.get("headlines") or [""])[0][:160],
@@ -281,18 +329,22 @@ def read_log(path: str = LOG_PATH) -> list[dict]:
 # Learning the news weight from the agent's own matured calls
 # ---------------------------------------------------------------------------
 def label_outcomes(rows: list[dict], fetch: Callable[[str], pd.DataFrame]) -> list[dict]:
-    """Attach the stop/target outcome (y) of each logged setup, using the SAME barrier rules as training.
+    """Attach the swing-cycle outcome (y) of each logged long entry, using the SAME rules as training.
 
-    Skipped: rows whose window isn't complete, and rows that overlap an already-kept row for the same
-    ticker and direction (consecutive days share most of their outcome window).
+    Only long entry setups are scored; bearish rows are exit/avoid context and never trades. Skipped:
+    rows whose cycle isn't complete, and rows that overlap an already-kept row for the same ticker
+    (consecutive days share most of their outcome window).
     """
     uniq: dict[tuple, dict] = {}
     for r in rows:  # newest log entry wins for the same ticker/day/setup
+        if (r.get("setup") not in setups.ENTRY_SETUPS or r.get("direction", 1) < 0
+                or r.get("signal") == "SELL"):
+            continue
         uniq[(r.get("ticker"), r.get("as_of"), r.get("setup"))] = r
     ordered = sorted(uniq.values(), key=lambda r: (str(r.get("ticker")), str(r.get("as_of"))))
 
     ohlc: dict[str, Optional[pd.DataFrame]] = {}
-    last_kept: dict[tuple, int] = {}
+    last_kept: dict[str, int] = {}
     out: list[dict] = []
     for r in ordered:
         if not r.get("bar_complete", True):
@@ -312,15 +364,19 @@ def label_outcomes(rows: list[dict], fetch: Callable[[str], pd.DataFrame]) -> li
         i = int(df.index.get_indexer([pd.Timestamp(r["as_of"])])[0])
         if i < 0:
             continue
-        key = (tkr, r.get("direction"))
-        if key in last_kept and i - last_kept[key] < setups.MAX_HOLD:
+        if tkr in last_kept and i - last_kept[tkr] < setups.MAX_CYCLE_BARS:
             continue
-        res = setups.barrier_outcome(df["Open"].to_numpy(float), df["High"].to_numpy(float), df["Low"].to_numpy(float),
-                                     df["Close"].to_numpy(float), i, float(r["direction"]), float(atr_pct))
+        rf = resistance.resistance_frame(df, setups.atr(df), setups.RESISTANCE_PIVOT_K)
+        ema50 = df["Close"].ewm(span=50, adjust=False, min_periods=50).mean().to_numpy(float)
+        res = setups.cycle_outcome(
+            df["Open"].to_numpy(float), df["High"].to_numpy(float), df["Low"].to_numpy(float),
+            df["Close"].to_numpy(float), float(atr_pct), i,
+            rf["resistance"].to_numpy(float), rf["next_resistance"].to_numpy(float), ema50,
+        )
         if res is None:
-            continue  # outcome hasn't played out yet
-        last_kept[key] = i
-        out.append({**r, "y": res[0], "R": res[1]})
+            continue  # cycle hasn't played out yet
+        last_kept[tkr] = i
+        out.append({**r, "y": res[0], "R": res[1], "bars": res[2], "exit_reason": res[3]})
     return out
 
 

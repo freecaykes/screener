@@ -1,5 +1,5 @@
 """
-train/setups.py -- swing setups (pullback / breakout, long and short) and their outcomes.
+train/setups.py -- swing setups (long entries, with bearish patterns as exit/avoid context) and their outcomes.
 
 Training and live inference both call build_setup_table(), so a setup means exactly the
 same thing in production as in the data the model learned from.
@@ -11,13 +11,18 @@ The four setups (all evaluated on COMPLETED daily bars)
                   minimum": a minimum is only knowable afterwards, so we wait for the first sign the
                   dip has stopped, and fire only on that first bar.
   breakout_buy  : close above the prior BREAKOUT_LOOKBACK-day high on >= 1.3x volume, above the 50 EMA.
-  rally_sell    : mirror of pullback_buy in a downtrend (rally into resistance that has stalled).
-  breakdown_sell: mirror of breakout_buy (close below the prior 20-day low on volume).
+  rally_sell    : mirror of pullback_buy in a downtrend (exit/avoid context, NOT a short entry).
+  breakdown_sell: mirror of breakout_buy (exit/avoid context, NOT a short entry).
 
-Outcome (the "triple barrier"): after a setup fires on bar t, enter at the NEXT open and ask whether
-price reaches the profit target (TP_ATR x ATR) before the stop (SL_ATR x ATR) within MAX_HOLD bars.
-A tight stop that survives means the entry was close to the low (or high, for sells) -- which is
-what "as close to a local minimum as possible" means in measurable terms.
+Long-only policy: only ENTRY_SETUPS (pullback_buy / breakout_buy) can produce a BUY. The two
+bearish patterns are retained as exit/avoid warnings because the live system never shorts.
+
+Outcome (the "cycle"): after an entry fires on bar t, enter at the NEXT open and hold until the
+trade exits. The exit is the strategy rule: sell into the nearest confirmed swing high
+(train/resistance.py) when it is rejected, hold through a breakout and move to the next level, or
+leave on the stop / a close below the 50 EMA / the maximum cycle length. R is measured in units of
+the stop distance, so the model learns the expected result of the actual swing cycle rather than a
+fixed 2:1 barrier.
 
 GRADED MATCHING. Every day every setup gets a match score in (0, 1]: the geometric mean of its component
 scores, each of which is exactly 1.0 when that condition is fully met and decays smoothly as it is missed.
@@ -35,51 +40,61 @@ import logging
 import numpy as np
 import pandas as pd
 
-from train import features
+from train import features, resistance
 
 # ---- strategy policy ---------------------------------------------------------
-TP_ATR = 2.0            # profit target, in ATRs from entry
-SL_ATR = 1.0            # stop, in ATRs from entry  (so the trade is 2R if it works)
-MAX_HOLD = 10           # time stop, in trading bars after entry
-COST_PCT = 0.10         # assumed round-trip cost + slippage, % of price (a short may cost more)
+TP_ATR = 2.0            # fallback profit target, in ATRs from entry (used when no resistance exists)
+SL_ATR = 1.0            # stop, in ATRs from entry
+MAX_HOLD = 10           # legacy fixed-barrier hold, kept for backtest/old callers only
+MAX_CYCLE_BARS = 60     # maximum swing cycle length; the primary exits are resistance / stop / trend
+COST_PCT = 0.10         # assumed round-trip cost + slippage, % of price
 PULLBACK_MIN_ATR = 1.5  # dip from the 10-bar high must be at least this many ATRs
 PULLBACK_WINDOW = 10
 BREAKOUT_LOOKBACK = 20
 BREAKOUT_MIN_REL_VOLUME = 1.3
 EMA_TOUCH_ATR = 0.25    # "at or below the 21 EMA" tolerance, in ATRs
 PARTIAL_BREAKOUT_BUFFER_ATR = 0.10  # intraday bars need a little room beyond the level
+RESISTANCE_PIVOT_K = 3  # bars on each side needed to confirm a swing high
+MIN_REWARD_R = 1.5      # skip entries whose room to resistance is below this many R
 
-SETUPS = ["pullback_buy", "breakout_buy", "rally_sell", "breakdown_sell"]
+ALL_SETUPS = ["pullback_buy", "breakout_buy", "rally_sell", "breakdown_sell"]
+ENTRY_SETUPS = ["pullback_buy", "breakout_buy"]
+SETUPS = ALL_SETUPS  # the table still reports all four; only ENTRY_SETUPS can produce a BUY
 
-# Direction-normalised features: for sells the return-like ones are multiplied by -1 so that
-# "positive" always means "in the direction of the trade". That lets buys and sells share one model.
+# Long-only features. `is_breakout` distinguishes the two entry setups; the direction-like
+# features are kept signed for the trade (always +1 for a long entry).
 SETUP_FEATURES: list[str] = [
-    "direction",           # +1 buy setups, -1 sell setups
-    "is_breakout",         # 1 breakout/breakdown, 0 pullback/rally
-    "depth_atr",           # buys: dip from 10-bar high; sells: rally from 10-bar low (in ATRs)
-    "bo_atr",              # how far through the 20-bar high (buys) / low (sells), in ATRs
-    "ema21_gap_atr_s",     # distance beyond the 21 EMA in the trade's favour (pullbacks: below it for buys)
-    "trend_slope_atr_s",   # 50 EMA 10-bar slope in ATRs, signed by direction
+    "direction",           # +1 for the long-only entry model
+    "is_breakout",         # 1 breakout, 0 pullback
+    "depth_atr",           # dip from the 10-bar high, in ATRs
+    "bo_atr",              # how far through the 20-bar high, in ATRs
+    "ema21_gap_atr_s",     # distance beyond the 21 EMA in the trade's favour
+    "trend_slope_atr_s",   # 50 EMA 10-bar slope in ATRs
     "atr_pct",             # ATR as % of price
     "rel_volume",
     "gap_pct_s",
     "ret_5d_s",
-    "rs_5d_s",             # 5d return relative to the benchmark, signed
+    "rs_5d_s",             # 5d return relative to the benchmark
     "rs_20d_s",
     "mom_12_1_s",
-    "range_pos_s",         # position in the 52-week range, signed (buys: high = near highs)
+    "range_pos_s",         # position in the 52-week range (high = near highs)
     "vix_current",
-    "match",               # how fully the chosen setup is formed, 0-1 (1 = every condition met)
+    "match",               # how fully the chosen setup is formed, 0-1
     "m_pullback_buy",      # the match score of each setup (lets the model see ambiguity)
     "m_breakout_buy",
     "m_rally_sell",
     "m_breakdown_sell",
+    "dist_res_pct",        # % to the nearest confirmed swing high above price
+    "dist_res_atr",        # ATRs to that resistance
+    "room_R",              # reward to resistance in units of the stop distance
+    "at_new_high",         # 1 when there is no overhead resistance
     "days_to_earn",        # optional (NaN when unknown)
 ]
 COMPONENT_COLS = ["c_pb_trend", "c_pb_dip", "c_pb_touch", "c_pb_rev", "c_bo_break", "c_bo_vol", "c_bo_trend",
                   "c_rs_trend", "c_rs_rally", "c_rs_touch", "c_rs_rev", "c_bd_break", "c_bd_vol", "c_bd_trend"]
+RESISTANCE_COLS = ["resistance", "next_resistance", "resistance_date", "resistance_rejected"]
 MATCH_FLOOR = 0.05      # a missing component pulls the match down hard but never to exactly zero
-OPTIONAL_SETUP_FEATURES = ["days_to_earn"]
+OPTIONAL_SETUP_FEATURES = ["days_to_earn", "dist_res_pct", "dist_res_atr", "room_R"]
 REQUIRED_SETUP_FEATURES = [c for c in SETUP_FEATURES if c not in OPTIONAL_SETUP_FEATURES]
 
 
@@ -116,7 +131,7 @@ def build_setup_table(
     (1.0 = every condition of the strict rule is met, and `hard` is 1). Rows with any undefined REQUIRED
     feature (indicator warm-up etc.) are dropped, so `.iloc[-1]` is always a complete row.
     """
-    cols = ["Close", "setup", "hard"] + SETUP_FEATURES + COMPONENT_COLS
+    cols = ["Close", "setup", "hard"] + SETUP_FEATURES + COMPONENT_COLS + RESISTANCE_COLS
     feats = features.build_features(prices, vix, bench, earnings)  # generic, shared feature set
     if feats.empty:
         return pd.DataFrame(columns=cols)
@@ -124,6 +139,7 @@ def build_setup_table(
     close, high, low = prices["Close"].astype(float), prices["High"].astype(float), prices["Low"].astype(float)
     open_ = prices["Open"].astype(float)
     a = atr(prices)
+    res_frame = resistance.resistance_frame(prices, a, RESISTANCE_PIVOT_K)
     ema21 = close.ewm(span=21, adjust=False, min_periods=21).mean()
     ema50 = close.ewm(span=50, adjust=False, min_periods=50).mean()
 
@@ -219,6 +235,14 @@ def build_setup_table(
     for k, name in enumerate(SETUPS):
         t[f"m_{name}"] = M[:, k]
     t["days_to_earn"] = feats["days_to_earn"].reindex(close.index)
+    t["dist_res_pct"] = res_frame["dist_res_pct"]
+    t["dist_res_atr"] = res_frame["dist_res_atr"]
+    t["room_R"] = res_frame["dist_res_atr"] / SL_ATR
+    t["at_new_high"] = res_frame["at_new_high"]
+    t["resistance"] = res_frame["resistance"]
+    t["next_resistance"] = res_frame["next_resistance"]
+    t["resistance_date"] = res_frame["resistance_date"]
+    t["resistance_rejected"] = res_frame["resistance_rejected"]
     for name, comp in zip(COMPONENT_COLS, [c_pb_trend, c_pb_dip, c_pb_touch, c_pb_rev, c_bo_break, c_vol, c_bo_trend,
                                            c_rs_trend, c_rs_rally, c_rs_touch, c_rs_rev, c_bd_break, c_vol, c_bd_trend]):
         t[name] = comp
@@ -311,19 +335,77 @@ def barrier_outcome(o, h, l, c, i: int, d: float, atr_pct: float,
     return 0, float(d * (c[last] / entry - 1.0) / sl_dist), hold
 
 
+def cycle_outcome(o, h, l, c, atr_pct: float, i: int, res, nxt, ema50,
+                  sl_atr: float = SL_ATR, hold: int = MAX_CYCLE_BARS):
+    """Long-only swing cycle from a completed signal bar `i`, entered at the NEXT open.
+
+    The exit follows the strategy rule:
+      * sell into the nearest confirmed swing high when the bar touches it and closes below
+        (a rejection);
+      * hold through a breakout and move the target to the next confirmed swing high;
+      * leave on the stop, a close below the 50 EMA, or after `hold` bars.
+
+    Returns (y, R, bars, reason) or None if the cycle is not complete yet.
+    R is in units of the stop distance. A gap through the stop fills at the open.
+    """
+    n = len(c)
+    if i + 1 >= n:
+        return None
+    entry = o[i + 1]
+    if not np.isfinite(entry) or entry <= 0 or not np.isfinite(atr_pct) or atr_pct <= 0:
+        return None
+
+    stop_dist = sl_atr * atr_pct / 100.0
+    stop = entry * (1.0 - stop_dist)
+    target = np.nan
+    for candidate in (res[i], nxt[i]):
+        if np.isfinite(candidate) and candidate > entry:
+            target = candidate
+            break
+
+    last = i + hold
+    for k in range(i + 1, min(last, n - 1) + 1):
+        if l[k] <= stop:
+            fill = min(stop, o[k])
+            return 0, float((fill / entry - 1.0) / stop_dist), k - i, "stop"
+        if np.isfinite(target) and h[k] >= target:
+            if c[k] < target:
+                return 1, float((target / entry - 1.0) / stop_dist), k - i, "resistance_reject"
+            # breakout: hold and look for the next confirmed level above the new close
+            target = np.nan
+            for candidate in (res[k], nxt[k]):
+                if np.isfinite(candidate) and candidate > c[k]:
+                    target = candidate
+                    break
+        if np.isfinite(ema50[k]) and c[k] < ema50[k]:
+            r = float((c[k] / entry - 1.0) / stop_dist)
+            return (1 if r > 0 else 0), r, k - i, "trend_break"
+
+    if last > n - 1:
+        return None  # window not complete and nothing hit yet
+    r = float((c[last] / entry - 1.0) / stop_dist)
+    return (1 if r > 0 else 0), r, hold, "time"
+
+
 def label_rows(prices: pd.DataFrame, table: pd.DataFrame) -> pd.DataFrame:
-    """Add y, R, bars to the rows of `table` (each row's outcome from its own date). Unmatured rows dropped."""
+    """Add y, R, bars, exit_reason using the long-only swing cycle. Unmatured rows dropped."""
     o, h, l, c = (prices[k].to_numpy(float) for k in ["Open", "High", "Low", "Close"])
     pos = prices.index.get_indexer(table.index)
-    ys, rs, bs, keep = [], [], [], []
+    ema50 = prices["Close"].ewm(span=50, adjust=False, min_periods=50).mean().to_numpy(float)
+    rf = resistance.resistance_frame(prices, atr(prices), RESISTANCE_PIVOT_K)
+    res_full = rf["resistance"].to_numpy(float)
+    nxt_full = rf["next_resistance"].to_numpy(float)
+    ys, rs, bs, reasons, keep = [], [], [], [], []
     for (date, row), i in zip(table.iterrows(), pos):
-        d = row["direction"] if row["direction"] != 0 else 1.0
-        res = barrier_outcome(o, h, l, c, int(i), float(d), float(row["atr_pct"])) if i >= 0 else None
-        if res is None:
+        if i < 0:
             continue
-        keep.append(date); ys.append(res[0]); rs.append(res[1]); bs.append(res[2])
+        out = cycle_outcome(o, h, l, c, float(row["atr_pct"]), int(i), res_full, nxt_full, ema50)
+        if out is None:
+            continue
+        keep.append(date)
+        ys.append(out[0]); rs.append(out[1]); bs.append(out[2]); reasons.append(out[3])
     out = table.loc[keep].copy()
-    out["y"], out["R"], out["bars"] = ys, rs, bs
+    out["y"], out["R"], out["bars"], out["exit_reason"] = ys, rs, bs, reasons
     return out
 
 

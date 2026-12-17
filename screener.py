@@ -79,21 +79,11 @@ async def queue_ticker(ticker: str, trigger: str, force: bool = False) -> bool:
 def print_result(ticker: str, result: dict) -> None:
     ind = result.get("indicators") or {}
     d = result.get("signal_detail") or {}
-    provisional = bool(d.get("provisional", False))
-    as_of_label = result.get("as_of_ts") or result.get("as_of", "n/a")
+    as_of_label = result.get("as_of", "n/a")
     logging.info(
         f"{ticker} @ {time.strftime('%H:%M:%S')} "
-        f"({'PROVISIONAL intraday' if provisional else 'completed session'}: {as_of_label}), "
-        f"vs {result.get('benchmark', 'benchmark')}"
+        f"(completed session: {as_of_label}), vs {result.get('benchmark', 'benchmark')}"
     )
-    reaction = result.get("price_reaction") or {}
-    if reaction.get("live"):
-        logging.info(
-            f"   Intraday : last {reaction['last']:.2f} ({reaction['session_move_pct']:+.2f}%), "
-            f"gap {reaction['gap_pct']:+.2f}%, range {reaction['range_pos']:.0%}, "
-            f"volume {reaction['volume_pace']:.2f}x pace, "
-            f"{reaction['session_fraction']:.0%} elapsed"
-        )
     logging.info(f"   Headline : {' | '.join(result.get('headlines') or ['(none)'])}")
     dte = ind.get("days_to_earn")
     if dte is not None and math.isfinite(dte):
@@ -134,19 +124,29 @@ def print_result(ticker: str, result: dict) -> None:
         logging.info(f"   Odds     : any-day {d['p_any']:.0%} -> this setup -> final {d['p_final']:.0%} (setup evidence {d['setup_trust']:.2f}, model {d['model_trust']:.2f}, news weight {d['gamma']:.2f} [{d['gamma_source']}])")
         logging.info(f"   Value    : EV {d['ev_R']:+.2f}R per trade after {d['cost_R']:.2f}R costs ({'validated' if d['validated'] else 'NOT validated out-of-sample'})")
 
-    plan = d.get("plan")
+    plan = d.get("plan") or {}
+    if plan.get("at_new_high"):
+        logging.info("   Resistance: none overhead (at a new high; hold through the breakout)")
+    elif plan.get("resistance") is not None:
+        room = plan.get("room_R")
+        room_text = f" | room {room:.2f}R" if room is not None else ""
+        logging.info(f"   Resistance: {plan['resistance']:.2f}{room_text}")
+        if plan.get("next_resistance") is not None:
+            logging.info(f"               next {plan['next_resistance']:.2f} after a close above it")
+
     if plan and (d.get("watch") or result["signal"] != "HOLD"):   # a plan for a weak match would be noise
-        verb = "Buy" if d.get("direction", 1) > 0 else "Sell/short"
+        verb = "Sell/exit" if result["signal"] == "SELL" else "Buy"
         logging.info(f"   Plan     : {verb} near {plan['entry_ref']:.2f} | stop {plan['stop']:.2f} ({plan['stop_pct']:.1f}%) | target {plan['target']:.2f} ({plan['target_pct']:.1f}%) | exit by {plan['max_hold_date']}")
 
-    prefix = "PROVISIONAL " if provisional else ""
     if result["signal"] == "HOLD":
         tag = "WATCH" if d.get("watch") else "HOLD"
-        logging.info(f"   Signal   : **{prefix}HOLD** [{tag}] {d.get('reason', '')}")
+        logging.info(f"   Signal   : **HOLD** [{tag}] {d.get('reason', '')}")
+    elif result["signal"] == "SELL":
+        logging.info(f"   Signal   : **SELL** (resistance rejected -- exit the long if held)")
     else:
         logging.info(
-            f"   Signal   : **{prefix}{result['signal']}** "
-            f"(P(target before stop) {result['signal_confidence']:.0%})"
+            f"   Signal   : **{result['signal']}** "
+            f"(P(profitable cycle) {result['signal_confidence']:.0%})"
         )
 
 
@@ -162,11 +162,9 @@ async def consumer(id: int, ticker_agent: TickerAgent):
             print_result(ticker, result)
             signal = result["signal"]
             detail = result.get("signal_detail") or {}
-            provisional = bool(detail.get("provisional", False))
-            if "HOLD" not in signal:
+            if "HOLD" not in signal:   # HOLD stays in the log; only BUY / SELL notify
                 previous = LAST_NOTIFIED.get(ticker)
-                if previous != signal or not provisional:
-                    tag = "PROVISIONAL " if provisional else ""
+                if previous != signal:
                     plan = detail.get("plan") or {}
                     plan_text = ""
                     if plan:
@@ -174,10 +172,11 @@ async def consumer(id: int, ticker_agent: TickerAgent):
                             f"\n Entry {plan.get('entry_ref')} | stop {plan.get('stop')} "
                             f"| target {plan.get('target')}"
                         )
+                    why = ("resistance rejected -- exit the long if held" if signal == "SELL"
+                           else f"P(profitable cycle) {result['signal_confidence']:.0%}")
                     notify(
-                        f"[{ticker}] - {tag}{signal}",
-                        f"Signal: **{tag}{result['signal']}** "
-                        f"(P(target before stop) {result['signal_confidence']:.0%})\n"
+                        f"[{ticker}] - {signal}",
+                        f"Signal: **{result['signal']}** ({why})\n"
                         f"Headline : {' | '.join(result.get('headlines') or ['(none)'])}"
                         f"{plan_text}",
                         priority="max",
@@ -291,7 +290,7 @@ async def price_source():
             last_price.clear()
             last_pace.clear()
             last_queue.clear()
-            LAST_NOTIFIED.clear()  # a new session may produce the same provisional label again
+            LAST_NOTIFIED.clear()  # a new session may produce the same signal label again
 
         try:
             snapshots = await asyncio.to_thread(

@@ -41,18 +41,19 @@ class AgentState(TypedDict):
     price_data: Optional[pd.DataFrame]
     indicators: dict            # setup features of the last COMPLETED session (+ Close)
     as_of: str                  # that session's date
-    as_of_ts: str               # exact snapshot time for a provisional intraday bar
-    bar_complete: bool          # False while the current session is still trading
-    price_reaction: dict        # live price/volume reaction snapshot
+    bar_complete: bool          # always True: decisions use completed daily bars only
     risk_atr_pct: float         # ATR from completed daily bars, used for stops/targets
-    provisional_signal: str
-    provisional_detail: dict
     benchmark: str              # reference for the relative-strength features (e.g. SPY)
     setup: str                  # best-matching setup: pullback_buy | breakout_buy | rally_sell | breakdown_sell
     setup_match: float          # how fully formed it is, 0-1 (1 = every condition of the strict rule is met)
     setup_hard: bool            # True when the strict rule fired
     setup_gaps: list            # what the setup is still missing (empty when fully formed)
-    p_info: Optional[dict]      # layered probability the trade hits its target before its stop
+    resistance: float           # nearest confirmed swing high above price (NaN if at a new high)
+    next_resistance: float      # next confirmed swing high above that
+    room_R: float               # reward to resistance in stop distances
+    at_new_high: bool
+    resistance_rejected: bool   # the last completed bar touched resistance and closed below it
+    p_info: Optional[dict]      # layered probability the swing cycle is profitable
     news_analysis: Optional[dict]  # LLM reading of the headlines in the context of the setup
     sentiment_score: float      # news_analysis["sentiment"] (0 if none)
     signal: str
@@ -108,7 +109,6 @@ class TickerAgent:
         workflow.add_node("skip_irrelevant", self._skip_irrelevant)
         workflow.add_node("compute_indicators", self._compute_indicators)
         workflow.add_node("setup_probability", self._setup_probability)
-        workflow.add_node("provisional_signal", self._provisional_signal)
         workflow.add_node("news_analysis", self._news_analysis)
         workflow.add_node("generate_signal", self._generate_signal)
 
@@ -121,8 +121,7 @@ class TickerAgent:
             {"relevant": "compute_indicators", "irrelevant": "skip_irrelevant"},
         )
         workflow.add_edge("compute_indicators", "setup_probability")
-        workflow.add_edge("setup_probability", "provisional_signal")
-        workflow.add_edge("provisional_signal", "news_analysis")
+        workflow.add_edge("setup_probability", "news_analysis")
         workflow.add_edge("news_analysis", "generate_signal")
         workflow.add_edge("generate_signal", END)
         workflow.add_edge("skip_irrelevant", END)
@@ -182,7 +181,7 @@ class TickerAgent:
         unrelated (or there is no news at all).
         """
         state["headline_relevance"] = {"relevant": True, "reason": ""}
-        if state.get("trigger") in ("scan", "price"):
+        if state.get("trigger") == "scan":
             return state
 
         headlines = state.get("headlines") or []
@@ -261,91 +260,56 @@ Reply with ONLY this JSON object:
         return state
 
     async def _compute_indicators(self, state: AgentState) -> AgentState:
-        # Uses train/setups.py + train/features.py -- the exact code the model was trained with.
-        # Blocking yfinance calls run in threads so they don't stall the event loop.
+        """Build the setup table from completed daily bars. Decisions are daily only: never intraday.
+
+        Uses train/setups.py + train/features.py -- the exact code the model was trained with.
+        Blocking yfinance calls run in threads so they don't stall the event loop.
+        """
         ticker = state["ticker"]
         trigger = state.get("trigger", "news")
         benchmark = features.benchmark_for(ticker)
-        session = features.market_session(
-            start=cfg.runtime.session_start, end=cfg.runtime.session_end
-        )
-        use_live = bool(cfg.runtime.intraday_enabled and trigger != "scan" and session["is_open"])
+        force = trigger == "scan"
 
         state["benchmark"] = benchmark
         state["setup"], state["indicators"], state["price_data"] = "", {}, None
         state["setup_match"], state["setup_hard"], state["setup_gaps"] = 0.0, False, []
-        state["provisional_signal"], state["provisional_detail"] = "", {}
-        state["price_reaction"] = {}
-        state["bar_complete"] = not use_live
-        state["as_of_ts"] = session["now"]
+        state["resistance"], state["next_resistance"] = float("nan"), float("nan")
+        state["room_R"], state["at_new_high"], state["resistance_rejected"] = float("nan"), False, False
+        state["bar_complete"] = True
 
-        if use_live:
-            (prices, reaction), vix, bench, earnings = await asyncio.gather(
-                asyncio.to_thread(
-                    features.fetch_live_prices,
-                    ticker,
-                    cfg.runtime.intraday_interval,
-                    cfg.runtime.volume_profile_days,
-                    None,
-                    False,
-                    cfg.runtime.session_start,
-                    cfg.runtime.session_end,
-                ),
-                asyncio.to_thread(features.fetch_vix_live),
-                asyncio.to_thread(features.fetch_bench_live, ticker),
-                asyncio.to_thread(features.fetch_earnings_dates_cached, ticker),
-            )
-            if not reaction.get("live"):
-                # No intraday snapshot: fall back to the last completed daily bar rather than
-                # feeding a partial daily bar into the model.
-                use_live = False
-                state["bar_complete"] = True
-                prices = features.drop_incomplete_last_bar(prices)
-                table = await asyncio.to_thread(
-                    setups.build_setup_table, prices, vix, bench, earnings
-                )
-            else:
-                state["price_reaction"] = reaction
-                state["bar_complete"] = False
-                state["as_of_ts"] = reaction.get("as_of_ts", session["now"])
-                table = await asyncio.to_thread(
-                    setups.build_live_setup_table, prices, vix, bench, earnings
-                )
-        else:
-            force = trigger == "scan"
-            prices, vix_df, bench_df, earnings = await asyncio.gather(
-                asyncio.to_thread(
-                    features.fetch_history_cached,
-                    ticker,
-                    features.LIVE_PERIOD,
-                    None,
-                    900,
-                    force,
-                ),
-                asyncio.to_thread(
-                    features.fetch_history_cached,
-                    "^VIX",
-                    features.LIVE_PERIOD,
-                    None,
-                    900,
-                    force,
-                ),
-                asyncio.to_thread(
-                    features.fetch_history_cached,
-                    benchmark,
-                    features.LIVE_PERIOD,
-                    None,
-                    900,
-                    force,
-                ),
-                asyncio.to_thread(features.fetch_earnings_dates_cached, ticker),
-            )
-            vix = vix_df["Close"] if not vix_df.empty else pd.Series(dtype=float)
-            bench = bench_df["Close"] if not bench_df.empty else pd.Series(dtype=float)
-            prices = features.drop_incomplete_last_bar(prices)
-            table = await asyncio.to_thread(
-                setups.build_setup_table, prices, vix, bench, earnings
-            )
+        prices, vix_df, bench_df, earnings = await asyncio.gather(
+            asyncio.to_thread(
+                features.fetch_history_cached,
+                ticker,
+                features.LIVE_PERIOD,
+                None,
+                900,
+                force,
+            ),
+            asyncio.to_thread(
+                features.fetch_history_cached,
+                "^VIX",
+                features.LIVE_PERIOD,
+                None,
+                900,
+                force,
+            ),
+            asyncio.to_thread(
+                features.fetch_history_cached,
+                benchmark,
+                features.LIVE_PERIOD,
+                None,
+                900,
+                force,
+            ),
+            asyncio.to_thread(features.fetch_earnings_dates_cached, ticker),
+        )
+        vix = vix_df["Close"] if not vix_df.empty else pd.Series(dtype=float)
+        bench = bench_df["Close"] if not bench_df.empty else pd.Series(dtype=float)
+        prices = features.drop_incomplete_last_bar(prices)
+        table = await asyncio.to_thread(
+            setups.build_setup_table, prices, vix, bench, earnings
+        )
 
         if table.empty:
             logging.warning(
@@ -356,21 +320,23 @@ Reply with ONLY this JSON object:
         latest = table.iloc[-1]
         state["price_data"] = prices
         state["as_of"] = table.index[-1].date().isoformat()
-        if not use_live:
-            state["as_of_ts"] = state["as_of"]
         state["setup"] = str(latest["setup"])            # always one of the four: the best match
         state["setup_match"] = float(latest["match"])
         state["setup_hard"] = bool(latest["hard"] == 1)
         state["setup_gaps"] = setups.describe_gaps(latest, state["setup"])
         state["indicators"] = {c: float(latest[c]) for c in setups.SETUP_FEATURES}  # days_to_earn may be NaN
         state["indicators"]["Close"] = float(latest["Close"])
+        state["resistance"] = float(latest["resistance"])
+        state["next_resistance"] = float(latest["next_resistance"])
+        state["room_R"] = float(latest["room_R"])
+        state["at_new_high"] = bool(latest["at_new_high"])
+        state["resistance_rejected"] = bool(latest["resistance_rejected"])
 
-        completed = prices.iloc[:-1] if use_live else prices
         risk_atr = float(latest["atr_pct"])
-        if len(completed) > 20:
-            completed_atr = setups.atr(completed)
+        if len(prices) > 20:
+            completed_atr = setups.atr(prices)
             last_atr = completed_atr.iloc[-1]
-            last_close = completed["Close"].iloc[-1]
+            last_close = prices["Close"].iloc[-1]
             if pd.notna(last_atr) and last_close > 0:
                 risk_atr = float(last_atr / last_close * 100.0)
         state["risk_atr_pct"] = risk_atr
@@ -387,54 +353,21 @@ Reply with ONLY this JSON object:
         logging.info(f"   [{state['ticker']}] {state['setup']} match {state['setup_match']:.2f} ({p['bucket']}): p(any day)={p['p_any']:.2f}  p(this kind of day)={p['p_group']:.2f}  -> p(final)={p['p_final']:.2f} (evidence {p['setup_trust']:.2f}, model {p['model_trust']:.2f}, validated={p['validated']})")
         return state
 
-    async def _provisional_signal(self, state: AgentState) -> AgentState:
-        """Fast, LLM-free read of the setup plus the live price/volume reaction."""
-        state["provisional_signal"], state["provisional_detail"] = "", {}
-        ind = state.get("indicators") or {}
-        if not ind or not state.get("setup"):
-            return state
-        out = decision.decide(
-            setup=state.get("setup", ""),
-            p_info=state.get("p_info"),
-            atr_pct=state.get("risk_atr_pct") or ind.get("atr_pct"),
-            last_close=ind.get("Close"),
-            as_of=state.get("as_of"),
-            news=None,
-            params=decision.load_params(),
-            days_to_earn=ind.get("days_to_earn"),
-            match=state.get("setup_match", 1.0),
-            hard=state.get("setup_hard", True),
-            gaps=state.get("setup_gaps"),
-            intraday=not state.get("bar_complete", True),
-            bar_complete=state.get("bar_complete", True),
-            price_reaction=state.get("price_reaction"),
-        )
-        state["provisional_signal"] = out["signal"]
-        state["provisional_detail"] = out["detail"]
-        logging.info(
-            f"   [pre-news] {state['ticker']} {out['signal']} "
-            f"(p={out['confidence']:.2f}, EV={out['score']:+.2f}R, "
-            f"{'live' if not state.get('bar_complete', True) else 'completed bar'})"
-        )
-        return state
-
     _SETUP_BRIEF = {
         "pullback_buy": "a pullback inside an uptrend that has just shown a reversal candle. The trader is deciding "
                         "whether to BUY the dip: is the dip noise or an overreaction, or has something lasting damaged the business?",
         "breakout_buy": "a breakout above the 20-day high on heavy volume. The trader is deciding whether to BUY: "
                         "is there a real catalyst behind the move, or is it unexplained?",
-        "rally_sell":   "a stalled bounce inside a downtrend. The trader is deciding whether to SELL: does the news give "
-                        "the bounce a lasting reason, or is it just a relief rally?",
-        "breakdown_sell": "a breakdown below the 20-day low on heavy volume. The trader is deciding whether to SELL: "
-                          "does the news explain and confirm the weakness?",
+        "rally_sell":   "a stalled bounce inside a downtrend. This system is long-only, so the question is whether to "
+                        "AVOID new buys / exit an existing long, not whether to short the bounce.",
+        "breakdown_sell": "a breakdown below the 20-day low on heavy volume. This system is long-only, so the question "
+                          "is whether to AVOID new buys / exit an existing long, not whether to short the weakness.",
     }
 
     async def _news_analysis(self, state: AgentState) -> AgentState:
-        """Read the headlines in the context of the setup and the live price/volume reaction.
+        """Read the headlines in the context of the completed-bar setup.
 
-        The deterministic provisional read above is already available here, so the LLM's job is
-        to interpret the news against what price and volume are actually doing. Identical
-        headlines reuse the cached analysis; price ticks do not call the LLM every time.
+        Identical headlines reuse the cached analysis, so repeated polls do not call the LLM again.
         """
         state["news_analysis"], state["sentiment_score"] = None, 0.0
         if not state.get("setup") or not state.get("headlines"):
@@ -455,39 +388,28 @@ Reply with ONLY this JSON object:
         formed = ("fully formed" if state.get("setup_hard") else
                   f"{int(state.get('setup_match', 0) * 100)}% of the way there; still missing: " + ("; ".join(state.get("setup_gaps") or ["nothing specific"])))
 
-        reaction = state.get("price_reaction") or {}
-        if reaction.get("live"):
-            reaction_text = (
-                f"last {reaction.get('last', float('nan')):.2f} "
-                f"({reaction.get('session_move_pct', 0.0):+.2f}% vs prior close), "
-                f"gap {reaction.get('gap_pct', 0.0):+.2f}%, "
-                f"session range position {reaction.get('range_pos', 0.0):.0%}, "
-                f"volume pace {reaction.get('volume_pace', 0.0):.2f}x normal, "
-                f"{reaction.get('session_fraction', 0.0):.0%} of the session elapsed"
+        resistance = state.get("resistance")
+        room_R = state.get("room_R")
+        if state.get("at_new_high"):
+            resistance_text = "price is at a new high with no confirmed resistance overhead"
+        elif resistance is not None and resistance == resistance:  # NaN-safe
+            resistance_text = (
+                f"nearest confirmed resistance {resistance:.2f} "
+                f"({room_R:.2f}R of room)" if room_R is not None and room_R == room_R
+                else f"nearest confirmed resistance {resistance:.2f}"
             )
         else:
-            reaction_text = "no live intraday snapshot; using the last completed session"
-
-        provisional = state.get("provisional_detail") or {}
-        provisional_plan = provisional.get("plan") or {}
-        provisional_text = (
-            f"{state.get('provisional_signal') or 'none'}; "
-            f"EV {provisional.get('ev_R', 'n/a')}R; "
-            f"entry {provisional_plan.get('entry_ref', 'n/a')}, "
-            f"stop {provisional_plan.get('stop', 'n/a')}, "
-            f"target {provisional_plan.get('target', 'n/a')}"
-        )
+            resistance_text = "no confirmed resistance overhead"
 
         prompt = f"""
-You are assisting a swing trader looking at {state['ticker']}.
+You are assisting a long-only swing trader looking at {state['ticker']}.
 Closest setup: {self._SETUP_BRIEF[state['setup']]}
 Chart status: the pattern is {formed}.
-Price/volume reaction so far: {reaction_text}.
-Mechanical provisional read: {provisional_text}.
+Resistance: {resistance_text}.
 
 Headlines: {' | '.join(state['headlines'])}
 
-Reply with ONLY the following JSON object, if there are no headlines provided, generatefrom the most recent top headlines of the stock that you think has the most significant, no other text:
+Use ONLY the headlines above. Do not invent or recall other news. Reply with ONLY the following JSON object:
 {{"sentiment": <number from -1 (very negative for the stock) to 1 (very positive)>,
  "thesis": "improved" | "intact" | "damaged" | "unclear"   (effect of this news on the company's business outlook),
  "materiality": <number 0 to 1: how much this could lastingly change the outlook; 0 = noise>,
@@ -542,9 +464,9 @@ Reply with ONLY the following JSON object, if there are no headlines provided, g
         return " ".join(parts).strip()
 
     async def _generate_signal(self, state: AgentState) -> AgentState:
-        """BUY / SELL only when the evidence for this kind of day (setup + how fully formed) holds out of
-        sample and the expected value after costs clears the bar (agent/decision.py). Otherwise HOLD, with
-        the setup, how formed it is, and the reason."""
+        """BUY only when the evidence for this long setup holds out of sample and the expected value
+        after costs clears the bar; SELL only on a resistance rejection; otherwise HOLD
+        (agent/decision.py)."""
         ind = state.get("indicators") or {}
         if not ind:  # data outage / too little history: say so, rather than "no setup"
             state["signal"], state["signal_confidence"], state["signal_score"] = "HOLD", 0.0, 0.0
@@ -563,9 +485,13 @@ Reply with ONLY the following JSON object, if there are no headlines provided, g
             match=state.get("setup_match", 1.0),
             hard=state.get("setup_hard", True),
             gaps=state.get("setup_gaps"),
-            intraday=not state.get("bar_complete", True),
-            bar_complete=state.get("bar_complete", True),
-            price_reaction=state.get("price_reaction"),
+            intraday=False,
+            bar_complete=True,
+            resistance=state.get("resistance"),
+            next_resistance=state.get("next_resistance"),
+            room_R=state.get("room_R"),
+            at_new_high=state.get("at_new_high", False),
+            resistance_rejected=state.get("resistance_rejected", False),
         )
 
         state["signal"] = out["signal"]

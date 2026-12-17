@@ -40,6 +40,7 @@ class AgentState(TypedDict):
     headline_relevance: dict    # early LLM gate: {"relevant": bool, "reason": str}
     price_data: Optional[pd.DataFrame]
     indicators: dict            # setup features of the last COMPLETED session (+ Close)
+    position: Optional[dict]    # Questrade holding: quantity, average_entry_price, derived metrics
     as_of: str                  # that session's date
     bar_complete: bool          # always True: decisions use completed daily bars only
     risk_atr_pct: float         # ATR from completed daily bars, used for stops/targets
@@ -130,9 +131,9 @@ class TickerAgent:
         self.app = self.workflow.compile()
         logging.debug(f"TickerAgent workflow compiled.")
 
-    async def run(self, ticker: str, trigger: str = "news") -> AgentState:
+    async def run(self, ticker: str, trigger: str = "news", position: Optional[dict] = None) -> AgentState:
         logging.info(f"Running agent for {ticker} ({trigger})...")
-        initial_state: AgentState = {"ticker": ticker, "trigger": trigger}
+        initial_state: AgentState = {"ticker": ticker, "trigger": trigger, "position": position}
         try:
             result = await self.app.ainvoke(initial_state)
             logging.info(f"Finished agent for {ticker}.")
@@ -340,7 +341,35 @@ Reply with ONLY this JSON object:
             if pd.notna(last_atr) and last_close > 0:
                 risk_atr = float(last_atr / last_close * 100.0)
         state["risk_atr_pct"] = risk_atr
+        state["position"] = self._position_metrics(
+            state.get("position"), state["indicators"].get("Close"), risk_atr
+        )
         return state
+
+    @staticmethod
+    def _position_metrics(
+        position: Optional[dict], close: Optional[float], atr_pct: Optional[float]
+    ) -> Optional[dict]:
+        if not position:
+            return position
+        out = dict(position)
+        try:
+            avg = float(out.get("average_entry_price"))
+            close = float(close)
+            atr_pct = float(atr_pct)
+        except (TypeError, ValueError):
+            return out
+        if not pd.notna(avg) or avg <= 0 or not pd.notna(close) or close <= 0:
+            return out
+        if not pd.notna(atr_pct) or atr_pct <= 0:
+            return out
+        stop_dist = close * setups.SL_ATR * atr_pct / 100.0
+        if stop_dist <= 0:
+            return out
+        out["unrealized_pct"] = (close / avg - 1.0) * 100.0
+        out["unrealized_R"] = (close - avg) / stop_dist
+        out["breakeven_R"] = (avg - close) / stop_dist
+        return out
 
     async def _setup_probability(self, state: AgentState) -> AgentState:
         """P(this setup reaches its target before its stop), layered by how much evidence supports each part."""
@@ -349,8 +378,14 @@ Reply with ONLY this JSON object:
         if not state.get("setup") or bundle is None:
             return state
         state["p_info"] = setup_model.predict_final(bundle, state["indicators"], state["setup"], state["setup_hard"])
+        state["p_info"] = decision.apply_holding(
+            state["p_info"],
+            state.get("position"),
+            state["indicators"].get("Close"),
+            state.get("risk_atr_pct") or state["indicators"].get("atr_pct"),
+        )
         p = state["p_info"]
-        logging.info(f"   [{state['ticker']}] {state['setup']} match {state['setup_match']:.2f} ({p['bucket']}): p(any day)={p['p_any']:.2f}  p(this kind of day)={p['p_group']:.2f}  -> p(final)={p['p_final']:.2f} (evidence {p['setup_trust']:.2f}, model {p['model_trust']:.2f}, validated={p['validated']})")
+        logging.info(f"   [{state['ticker']}] {state['setup']} match {state['setup_match']:.2f} ({p['bucket']}): p(any day)={p['p_any']:.2f}  p(this kind of day)={p['p_group']:.2f}  -> p(final)={p['p_final']:.2f} (evidence {p['setup_trust']:.2f}, model {p['model_trust']:.2f}, validated={p['validated']}, holding shift {p.get('holding_shift', 0.0):+.3f})")
         return state
 
     _SETUP_BRIEF = {
@@ -373,7 +408,13 @@ Reply with ONLY this JSON object:
         if not state.get("setup") or not state.get("headlines"):
             return state
 
-        headline_key = f"{state['setup']}|" + "|".join(state.get("headlines") or [])
+        position = state.get("position") or {}
+        position_key = "|".join(
+            str(position.get(k)) for k in ("quantity", "average_entry_price", "unrealized_pct")
+        )
+        headline_key = (
+            f"{state['setup']}|{position_key}|" + "|".join(state.get("headlines") or [])
+        )
         cached = self._news_analysis_cache.get(state["ticker"])
         if (
             cached
@@ -401,16 +442,36 @@ Reply with ONLY this JSON object:
         else:
             resistance_text = "no confirmed resistance overhead"
 
+        if position and position.get("average_entry_price") is not None:
+            close = (state.get("indicators") or {}).get("Close")
+            position_text = (
+                f"the account holds {position.get('quantity', 0):g} shares at average entry "
+                f"{float(position['average_entry_price']):.2f}"
+            )
+            if close is not None:
+                position_text += f"; latest close {float(close):.2f}"
+            if position.get("unrealized_pct") is not None:
+                position_text += f"; unrealized {float(position['unrealized_pct']):+.1f}%"
+            if position.get("unrealized_R") is not None:
+                position_text += f" ({float(position['unrealized_R']):+.2f}R)"
+            position_text += ". BUY means add, HOLD means keep, SELL means exit this position."
+        else:
+            position_text = (
+                "no open position in this ticker; BUY means open a new long, "
+                "SELL means avoid/exit an existing long."
+            )
+
         prompt = f"""
 You are assisting a long-only swing trader looking at {state['ticker']}.
 Closest setup: {self._SETUP_BRIEF[state['setup']]}
 Chart status: the pattern is {formed}.
 Resistance: {resistance_text}.
+Position: {position_text}
 
 Headlines: {' | '.join(state['headlines'])}
 
 Use ONLY the headlines above. Do not invent or recall other news.
-`recommendation` is your synthesis of sentiment, thesis and materiality: commit to exactly one action.
+`recommendation` is your synthesis of sentiment, thesis, materiality and the position: commit to exactly one action.
 Respond with ONLY a single valid JSON object -- no markdown, no code fences, no text before or after it.
 Every field below is required:
 {{"sentiment": <number from -1 (very negative for the stock) to 1 (very positive)>,
@@ -501,6 +562,7 @@ Every field below is required:
             room_R=state.get("room_R"),
             at_new_high=state.get("at_new_high", False),
             resistance_rejected=state.get("resistance_rejected", False),
+            position=state.get("position"),
         )
 
         state["signal"] = out["signal"]

@@ -10,6 +10,7 @@
 /dataSources.local.xml
 decision_params.json
 screener-cron.log
+questrade_tokens.json
 
 **/**/*.pkl
 **/**/*_log.json*

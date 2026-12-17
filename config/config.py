@@ -203,6 +203,8 @@ class SignalConfig:
     min_confidence: float = 0.28
     provisional_min_ev_r: float = 0.20    # incomplete intraday bars need stronger evidence
     earnings_blackout_cal_days: int = 14  # ~ the hold window: don't hold through earnings (relax if you want to)
+    holding_gamma: float = 0.20
+    holding_max_r: float = 3.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -211,9 +213,41 @@ class SignalConfig:
             "earnings_blackout_cal_days",
             "min_confidence",
             "provisional_min_ev_r",
+            "holding_gamma",
+            "holding_max_r",
         ):
             if getattr(self, name) < 0:
-                raise ValueError("signal.{name} must be >= 0")
+                raise ValueError(f"signal.{name} must be >= 0")
+
+
+@dataclass(frozen=True)
+class QuestradeConfig:
+    enabled: bool = False
+    client_id_env: str = "QUESTRADE_CLIENT_ID"
+    client_secret_env: str = "QUESTRADE_CLIENT_SECRET"
+    redirect_uri: str = "http://localhost:8765/questrade/callback"
+    scopes: str = "read_acc"
+    account_id: str = ""
+    refresh_interval_sec: int = 300
+    request_timeout_sec: int = 10
+    token_path: str = "questrade_tokens.json"
+    auth_url: str = "https://login.questrade.com/oauth2/authorize"
+    token_url: str = "https://login.questrade.com/oauth2/token"
+
+    def __post_init__(self) -> None:
+        if self.refresh_interval_sec < 1:
+            raise ValueError("questrade.refresh_interval_sec must be >= 1")
+        if self.request_timeout_sec <= 0:
+            raise ValueError("questrade.request_timeout_sec must be > 0")
+
+    @property
+    def client_id(self) -> str:
+        return os.environ.get(self.client_id_env, "").strip()
+
+    @property
+    def client_secret(self) -> str:
+        return os.environ.get(self.client_secret_env, "").strip()
+
 
 @dataclass(frozen=True)
 class Config:
@@ -223,6 +257,7 @@ class Config:
     indicators: IndicatorsConfig = field(default_factory=IndicatorsConfig)
     xgboost: XGBoostConfig = field(default_factory=XGBoostConfig)
     signals: SignalConfig = field(default_factory=SignalConfig)
+    questrade: QuestradeConfig = field(default_factory=QuestradeConfig)
 
 
 def _build(cls: type[T], raw: dict[str, Any], path: str = "") -> T:

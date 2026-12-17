@@ -35,4 +35,17 @@ api_key_env = "API_KEY"        # name of the env var / .env entry holding the ke
 [signals]
 min_ev_r = 0.05
 provisional_min_ev_r = 0.20
+holding_gamma = 0.20
+holding_max_r = 3.0
+
+[questrade]
+enabled = true
+client_id_env = "QUESTRADE_CLIENT_ID"
+client_secret_env = "QUESTRADE_CLIENT_SECRET"
+redirect_uri = "http://localhost:8765/questrade/callback"
+scopes = "read_acc"
+account_id = ""
+refresh_interval_sec = 300
+request_timeout_sec = 10
+token_path = "questrade_tokens.json"
 

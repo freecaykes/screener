@@ -37,10 +37,17 @@ import yfinance as yf
 
 
 from train import features, setups, train
-from agent import decision, newsfeed,TickerAgent
+from agent import decision, newsfeed, questrade, TickerAgent
 from config import get_config
 
 cfg = get_config()
+HOLDINGS: Optional[questrade.HoldingsStore] = None
+
+
+def active_tickers() -> list[str]:
+    if cfg.questrade.enabled:
+        return HOLDINGS.tickers() if HOLDINGS is not None else []
+    return list(cfg.general.tickers)
 
 # =============================================================================
 # CONCURRENT TICKER PROCESSOR (with semaphore)
@@ -88,6 +95,20 @@ def print_result(ticker: str, result: dict) -> None:
     dte = ind.get("days_to_earn")
     if dte is not None and math.isfinite(dte):
         logging.info(f"   Earnings : next in {dte:.0f} day(s)")
+
+    position = result.get("position") or d.get("holding") or {}
+    if position.get("average_entry_price") is not None:
+        pos_close = ind.get("Close")
+        parts = [
+            f"{float(position.get('quantity', 0)):g} sh @ avg {float(position['average_entry_price']):.2f}"
+        ]
+        if pos_close is not None:
+            parts.append(f"mark {float(pos_close):.2f}")
+        if position.get("unrealized_pct") is not None:
+            parts.append(f"unrealized {float(position['unrealized_pct']):+.1f}%")
+        if position.get("unrealized_R") is not None:
+            parts.append(f"({float(position['unrealized_R']):+.2f}R)")
+        logging.info(f"   Position : {' | '.join(parts)}")
 
     setup = result.get("setup") or ""
     if not setup:
@@ -160,7 +181,11 @@ async def consumer(id: int, ticker_agent: TickerAgent):
         IN_FLIGHT.add(ticker)
         try:
             logging.info(f"Worker {id} started processing {ticker} ({trigger})")
-            result = await ticker_agent.run(ticker, trigger=trigger)
+            position = HOLDINGS.get_position(ticker) if HOLDINGS is not None else None
+            if cfg.questrade.enabled and position is None:
+                logging.info(f"Worker {id} skipping {ticker}: not in current Questrade holdings")
+                continue
+            result = await ticker_agent.run(ticker, trigger=trigger, position=position)
             print_result(ticker, result)
             signal = result["signal"]
             detail = result.get("signal_detail") or {}
@@ -174,13 +199,22 @@ async def consumer(id: int, ticker_agent: TickerAgent):
                             f"\n Entry {plan.get('entry_ref')} | stop {plan.get('stop')} "
                             f"| target {plan.get('target')}"
                         )
+                    position = result.get("position") or {}
+                    position_text = ""
+                    if position.get("average_entry_price") is not None:
+                        position_text = (
+                            f"\n Position: {float(position.get('quantity', 0)):g} sh @ avg "
+                            f"{float(position['average_entry_price']):.2f}"
+                        )
+                        if position.get("unrealized_pct") is not None:
+                            position_text += f" ({float(position['unrealized_pct']):+.1f}%)"
                     why = (detail.get("reason") or "exit the long if held" if signal == "SELL"
                            else f"P(profitable cycle) {result['signal_confidence']:.0%}")
                     notify(
                         f"[{ticker}] - {signal}",
                         f"Signal: **{result['signal']}** ({why})\n"
                         f"Headline : {' | '.join(result.get('headlines') or ['(none)'])}"
-                        f"{plan_text}",
+                        f"{position_text}{plan_text}",
                         priority="max",
                     )
                     LAST_NOTIFIED[ticker] = signal
@@ -225,7 +259,7 @@ async def latest_headline(ticker: str, news_limit: int) -> Optional[str]:
 
 async def queue_new_headlines(news_limit: int) -> None:
     """Poll each ticker and enqueue it only when its newest headline changed."""
-    for ticker in cfg.general.tickers:
+    for ticker in active_tickers():
         headline = await latest_headline(ticker, news_limit)
         if not headline:
             logging.info(f"[{ticker}] no headline available; not queueing")
@@ -260,7 +294,7 @@ async def daily_scan():
         wait = seconds_until_next_scan()
         logging.info(f"next daily scan in {wait/3600:.1f}h")
         await asyncio.sleep(wait)
-        for ticker in cfg.general.tickers:
+        for ticker in active_tickers():
             logging.info(f"[daily scan] queueing {ticker}")
             await queue_ticker(ticker, "scan", force=True)
         await asyncio.sleep(60)  # don't fire twice for the same minute
@@ -294,10 +328,17 @@ async def price_source():
             last_queue.clear()
             LAST_NOTIFIED.clear()  # a new session may produce the same signal label again
 
+        tickers = active_tickers()
+        ticker_set = set(tickers)
+        for t in list(last_price):
+            if t not in ticker_set:
+                last_price.pop(t, None)
+                last_pace.pop(t, None)
+                last_queue.pop(t, None)
         try:
             snapshots = await asyncio.to_thread(
                 features.fetch_quote_snapshots,
-                cfg.general.tickers,
+                tickers,
                 cfg.runtime.intraday_interval,
                 cfg.runtime.volume_profile_days,
                 None,
@@ -309,7 +350,7 @@ async def price_source():
             continue
 
         now = time.time()
-        for ticker in cfg.general.tickers:
+        for ticker in tickers:
             snapshot = snapshots.get(ticker) or {}
             if not snapshot.get("live"):
                 continue
@@ -355,6 +396,42 @@ async def price_source():
             last_pace[ticker] = volume_pace
 
 
+async def holdings_source(client: questrade.QuestradeClient, store: questrade.HoldingsStore):
+    interval = cfg.questrade.refresh_interval_sec
+    logging.info(f"Questrade holdings refresh started — every {interval}s")
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            snapshot = await asyncio.to_thread(client.fetch_holdings)
+        except questrade.QuestradeEmptyHoldingsError:
+            raise
+        except Exception as e:
+            logging.error(
+                f"Questrade holdings refresh failed: {type(e).__name__}: {e}; "
+                "keeping last known holdings"
+            )
+            continue
+        old_tickers = set(store.tickers())
+        new_tickers = set(snapshot.tickers)
+        if new_tickers != old_tickers:
+            logging.info(
+                f"Questrade holdings changed: {sorted(old_tickers)} -> {sorted(new_tickers)}"
+            )
+            try:
+                await asyncio.to_thread(train.xgboost, list(snapshot.tickers))
+            except Exception as e:
+                logging.error(
+                    f"Retraining for updated Questrade holdings failed: {type(e).__name__}: {e}; "
+                    "keeping previous holdings"
+                )
+                continue
+        store.update(snapshot)
+        logging.info(
+            f"Questrade holdings refreshed for account {snapshot.account_id}: "
+            f"{len(snapshot.tickers)} position(s)"
+        )
+
+
 def _report_task_death(task: asyncio.Task) -> None:
     # gather(..., return_exceptions=True) would otherwise swallow a crashed task silently
     if not task.cancelled() and task.exception() is not None:
@@ -362,9 +439,30 @@ def _report_task_death(task: asyncio.Task) -> None:
 
 
 async def main():
+    global HOLDINGS
+    client = None
+    if cfg.questrade.enabled:
+        client = questrade.QuestradeClient(cfg.questrade)
+        try:
+            snapshot = await asyncio.to_thread(client.fetch_holdings)
+        except Exception as e:
+            logging.error(f"Questrade startup holdings fetch failed: {type(e).__name__}: {e}")
+            raise
+        store = questrade.HoldingsStore()
+        store.update(snapshot)
+        HOLDINGS = store
+        tickers = store.tickers()
+        logging.info(
+            f"Questrade account {snapshot.account_id}: using {len(tickers)} holding(s): "
+            f"{', '.join(tickers)}"
+        )
+    else:
+        tickers = list(cfg.general.tickers)
+        logging.info(f"Questrade disabled: using {len(tickers)} configured ticker(s)")
+
     # Training downloads ~10y per ticker, finds the setups and validates them, so keep it off the
     # event loop. (Cached after the first run; retrains if tickers, features or strategy change.)
-    await asyncio.to_thread(train.xgboost, cfg.general.tickers)
+    await asyncio.to_thread(train.xgboost, tickers)
     # Learn the news weight from past logged calls whose stop/target outcomes have since played out.
     params = await asyncio.to_thread(decision.refit_news)
     logging.info(f"news weight: {params['news_gamma']:.3f} log-odds per +1.0 ({params['source']}, n={params['n']}, sd={params['news_gamma_sd']:.3f})")
@@ -377,10 +475,26 @@ async def main():
     producer = asyncio.create_task(news_source())
     scanner = asyncio.create_task(daily_scan())
     pricer = asyncio.create_task(price_source())
-    for t in [producer, scanner, pricer, *consumers]:
+    tasks = [producer, scanner, pricer, *consumers]
+    holdings_task = None
+    if client is not None and HOLDINGS is not None:
+        holdings_task = asyncio.create_task(holdings_source(client, HOLDINGS))
+        tasks.append(holdings_task)
+    for t in tasks:
         t.add_done_callback(_report_task_death)
 
-    await asyncio.gather(producer, scanner, pricer, *consumers, return_exceptions=True)
+    pending = set(tasks)
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+        for t in done:
+            if t.cancelled():
+                continue
+            exc = t.exception()
+            if exc is not None and t is holdings_task:
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                raise exc
 
 
 def run() -> None:

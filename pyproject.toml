@@ -27,7 +27,8 @@ dependencies = [
     "numpy>=2.2.6",
     "asyncio>=3.4.3", # Usually already in stdlib, but safe
     "scikit-learn>=1.5.0",
-    "python-dotenv>=1.0.0"
+    "python-dotenv>=1.0.0",
+    "requests>=2.31.0"
 ]
 
 [project.optional-dependencies]
@@ -68,6 +69,7 @@ include = ["agent*", "train*", "config*", "notifications*", "backtest*"]
 
 [project.scripts]
 stock-agent = "screener:run"
+questrade-auth = "agent.questrade:cli"
 
 [build-system]
 requires = ["setuptools>=45", "wheel"]

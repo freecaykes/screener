@@ -108,6 +108,43 @@ def news_effect(setup: str, news: Optional[dict]) -> dict:
     }
 
 
+def apply_holding(
+    p_info: Optional[dict],
+    position: Optional[dict],
+    last_close: Optional[float],
+    atr_pct: Optional[float],
+) -> Optional[dict]:
+    """Shift the model probability by the position's unrealized cushion, in log-odds.
+
+    A position already in profit gets a small positive shift; one underwater gets a small negative
+    shift. The size is capped by cfg.signals.holding_max_r and scaled by holding_gamma, so this is a
+    transparent policy adjustment -- the trained XGBoost feature set is untouched.
+    """
+    if not p_info or not position or last_close is None or atr_pct is None:
+        return p_info
+    try:
+        avg_entry = float(position.get("average_entry_price"))
+        last_close = float(last_close)
+        atr_pct = float(atr_pct)
+    except (TypeError, ValueError):
+        return p_info
+    if not np.isfinite(avg_entry) or avg_entry <= 0:
+        return p_info
+    if not np.isfinite(last_close) or not np.isfinite(atr_pct) or atr_pct <= 0:
+        return p_info
+    stop_dist = last_close * setups.SL_ATR * atr_pct / 100.0
+    if stop_dist <= 0:
+        return p_info
+    unrealized_R = (last_close - avg_entry) / stop_dist
+    clipped = float(np.clip(unrealized_R, -cfg.signals.holding_max_r, cfg.signals.holding_max_r))
+    shift = float(cfg.signals.holding_gamma) * clipped
+    out = dict(p_info)
+    out["p_technical"] = float(p_info["p_final"])
+    out["holding_shift"] = shift
+    out["p_final"] = float(np.clip(_sigmoid(_logit(float(p_info["p_final"])) + shift), 0.01, 0.99))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # The decision (pure)
 # ---------------------------------------------------------------------------
@@ -136,6 +173,7 @@ def decide(
     room_R: Optional[float] = None,
     at_new_high: bool = False,
     resistance_rejected: bool = False,
+    position: Optional[dict] = None,
 ) -> dict:
     """Return {'signal', 'confidence', 'score', 'detail'} for a long-only swing advisory.
 
@@ -146,12 +184,15 @@ def decide(
     confidence = P(profitable cycle) after news; score = expected R per trade after costs.
     `resistance` is the nearest confirmed swing high above price; `room_R` is the reward to it in
     stop distances. When no resistance exists (`at_new_high`) the plan falls back to TP_ATR.
+    `position` is the account holding; its average entry price shifts p_info via apply_holding.
     """
     params = params or DEFAULT_PARAMS
     if not setup:
         return _hold("no setup available (data missing)")
     if atr_pct is None or not np.isfinite(atr_pct) or atr_pct <= 0 or last_close is None:
         return _hold("no volatility estimate (indicators unavailable)", setup=setup)
+    if position and p_info is not None and "p_technical" not in p_info:
+        p_info = apply_holding(p_info, position, last_close, atr_pct)
 
     provisional = bool(intraday or not bar_complete)
     rr_fallback = setups.TP_ATR / setups.SL_ATR
@@ -181,7 +222,8 @@ def decide(
     base = {"setup": setup, "direction": 1, "plan": plan, "rr": round(float(rr), 2),
             "match": round(float(match), 3), "hard": bool(hard), "bucket": bucket,
             "gaps": list(gaps or []), "provisional": provisional,
-            "bar_complete": bool(bar_complete), "price_reaction": dict(price_reaction or {})}
+            "bar_complete": bool(bar_complete), "price_reaction": dict(price_reaction or {}),
+            "holding": dict(position or {})}
 
     # Computed before any early exit so that blocked setups are still LOGGED with their probability and
     # news reading: you can later check whether the LLM's call and the blackout actually helped, and the
@@ -192,6 +234,8 @@ def decide(
     if p_info is not None:
         log_fields = {"p_pre_news": round(float(p_info["p_final"]), 3), "news": news,
                       "news_strength": round(eff["strength"], 3),
+                      "p_technical": round(float(p_info.get("p_technical", p_info["p_final"])), 3),
+                      "holding_shift": round(float(p_info.get("holding_shift", 0.0)), 3),
                       "llm_recommendation": eff["recommendation"], "ev_R": None}
 
     # Exit first: a rejected resistance is a SELL regardless of any entry probability.
@@ -233,6 +277,8 @@ def decide(
         "p_model": None if not np.isfinite(p_info["p_cal"]) else round(p_info["p_cal"], 3),
         "setup_trust": round(p_info["setup_trust"], 2), "model_trust": round(p_info["model_trust"], 2),
         "p_pre_news": round(p_pre, 3), "p_final": round(p, 3),
+        "p_technical": round(float(p_info.get("p_technical", p_pre)), 3),
+        "holding_shift": round(float(p_info.get("holding_shift", 0.0)), 3),
         "news": news, "news_strength": round(eff["strength"], 3),
         "llm_recommendation": eff["recommendation"],
         "gamma": round(gamma, 3),
@@ -306,6 +352,7 @@ def record(state: dict, out: dict, path: str = LOG_PATH) -> None:
         _LAST_RECORD[key] = (now, out["signal"], d.get("bucket"))
 
         news = d.get("news") or {}
+        holding = d.get("holding") or {}
         row = {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "ticker": state.get("ticker"), "as_of": state.get("as_of"),
@@ -320,7 +367,12 @@ def record(state: dict, out: dict, path: str = LOG_PATH) -> None:
             "room_R": (d.get("plan") or {}).get("room_R"),
             "at_new_high": (d.get("plan") or {}).get("at_new_high"),
             "resistance_rejected": bool((d.get("plan") or {}).get("resistance_rejected", False)),
-            "p_pre_news": d["p_pre_news"], "news_strength": d["news_strength"],
+            "p_pre_news": d["p_pre_news"], "p_technical": d.get("p_technical"),
+            "holding_shift": d.get("holding_shift"), "news_strength": d["news_strength"],
+            "average_entry_price": holding.get("average_entry_price"),
+            "quantity": holding.get("quantity"),
+            "unrealized_pct": holding.get("unrealized_pct"),
+            "unrealized_R": holding.get("unrealized_R"),
             "sentiment": news.get("sentiment"), "thesis": news.get("thesis"), "materiality": news.get("materiality"),
             "recommendation": news.get("recommendation"),
             "headline": (state.get("headlines") or [""])[0][:160],
